@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>Appartement — Interactive Walkthrough</title>
+<link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body>
+
+  <!-- Loading screen -->
+  <div id="loader">
+    <div class="loader-frame">
+      <svg class="loader-mark" viewBox="0 0 120 120" width="72" height="72">
+        <rect x="4" y="4" width="112" height="112" fill="none" stroke="var(--brass)" stroke-width="1" opacity="0.25"/>
+        <circle cx="60" cy="60" r="52" fill="none" stroke="var(--line-dim)" stroke-width="1"/>
+        <path id="loaderRing" d="M60 8 A52 52 0 1 1 59.9 8" fill="none" stroke="var(--brass)" stroke-width="1.5"/>
+        <circle cx="60" cy="60" r="3" fill="var(--brass)"/>
+      </svg>
+      <div class="loader-title">APPARTEMENT</div>
+      <div class="loader-sub" id="loaderSub">PREPARING WALKTHROUGH</div>
+      <div class="loader-bar"><div class="loader-bar-fill" id="loaderFill"></div></div>
+      <div class="loader-pct" id="loaderPct">0%</div>
+    </div>
+  </div>
+
+  <!-- 3D canvas mounts here -->
+  <div id="viewport"></div>
+
+  <!-- Corner frame, signature blueprint bracket -->
+  <svg id="frame" width="100%" height="100%">
+    <path class="corner" id="corner-tl" />
+    <path class="corner" id="corner-tr" />
+    <path class="corner" id="corner-bl" />
+    <path class="corner" id="corner-br" />
+  </svg>
+
+  <!-- Top bar -->
+  <header id="topbar">
+    <div class="wordmark">
+      <span class="wordmark-title">APPARTEMENT</span>
+      <span class="wordmark-rule"></span>
+      <span class="wordmark-sub">INTERACTIVE WALKTHROUGH</span>
+    </div>
+
+    <div class="floor-selector" id="floorSelector">
+      <button id="floorSelectorBtn" class="floor-selector-btn">
+        <svg viewBox="0 0 24 24" width="13" height="13"><path d="M12 3 L21 8 L12 13 L3 8 Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M3 12 L12 17 L21 12 M3 16 L12 21 L21 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+        <span id="floorSelectorLabel">Floor 1</span>
+        <svg viewBox="0 0 24 24" width="11" height="11"><path d="M6 9 L12 15 L18 9" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="floor-selector-menu" id="floorSelectorMenu">
+        <button class="floor-option active" data-floor="0">Floor 1<svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 13 L10 18 L19 7" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Bottom-left orientation readout -->
+  <div id="compass">
+    <svg viewBox="0 0 60 60" width="46" height="46">
+      <circle cx="30" cy="30" r="27" fill="none" stroke="var(--line-dim)" stroke-width="1"/>
+      <g id="compassNeedle">
+        <path d="M30 6 L34 30 L30 24 L26 30 Z" fill="var(--brass)"/>
+        <path d="M30 54 L26 30 L30 36 L34 30 Z" fill="var(--line-dim)"/>
+      </g>
+      <text x="30" y="14" text-anchor="middle" class="compass-n">N</text>
+    </svg>
+  </div>
+
+  <!-- Bottom-center Matterport-style pill toolbar -->
+  <div id="toolbar">
+    <button class="tool-btn" id="btnPlay" title="Play guided tour" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="16" height="16" id="playIcon"><path d="M7 5 L19 12 L7 19 Z" fill="currentColor"/></svg>
+      <svg viewBox="0 0 24 24" width="16" height="16" id="pauseIcon" style="display:none"><rect x="6" y="5" width="4" height="14" fill="currentColor"/><rect x="14" y="5" width="4" height="14" fill="currentColor"/></svg>
+    </button>
+
+    <div class="tool-sep"></div>
+
+    <button class="tool-btn active" id="modeDollhouse" data-mode="orbit" title="Dollhouse view">
+      <svg viewBox="0 0 24 24" width="17" height="17"><path d="M12 3 L21 8.5 V16 L12 21 L3 16 V8.5 Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M12 3 V12 M3 8.5 L12 12 L21 8.5 M12 12 V21" stroke="currentColor" stroke-width="1.2" fill="none"/></svg>
+    </button>
+    <button class="tool-btn" id="modePlan" data-mode="plan" title="Floor plan view">
+      <svg viewBox="0 0 24 24" width="17" height="17"><rect x="4" y="4" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M4 12 H20 M12 4 V20" stroke="currentColor" stroke-width="1"/></svg>
+    </button>
+    <button class="tool-btn" id="modeWalk" data-mode="walk" title="Walk (inside) view">
+      <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="12" cy="6" r="2.4" fill="currentColor"/><path d="M12 10 L12 16 M8 22 L11 15 M16 22 L13 15 M8 13 L12 11 L16 13" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>
+    </button>
+
+    <div class="tool-sep"></div>
+
+    <button class="tool-btn" id="btnMeasure" title="Measure distance" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="17" height="17"><path d="M3 17 L17 3 M3 17 L3 12 M3 17 L8 17 M17 3 L12 3 M17 3 L17 8" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button class="tool-btn" id="btnFurniture" title="Hide furniture" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="17" height="17"><path d="M4 11 V19 M20 11 V19 M4 14 H20 M6 14 V9 A2 2 0 0 1 8 7 H16 A2 2 0 0 1 18 9 V14" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+
+    <div class="tool-sep"></div>
+
+    <button class="tool-btn" id="btnShare" title="Share">
+      <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="18" cy="5" r="2.4" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="6" cy="12" r="2.4" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="18" cy="19" r="2.4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8.2 10.8 L15.8 6.2 M8.2 13.2 L15.8 17.8" stroke="currentColor" stroke-width="1.4"/></svg>
+    </button>
+    <button class="tool-btn" id="btnVR" title="View in VR" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" width="17" height="17"><path d="M3 8 A2 2 0 0 1 5 6 H19 A2 2 0 0 1 21 8 V15 A2 2 0 0 1 19 17 H16 L14 14 H10 L8 17 H5 A2 2 0 0 1 3 15 Z" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linejoin="round"/><circle cx="8.3" cy="11" r="1.3" fill="currentColor"/><circle cx="15.7" cy="11" r="1.3" fill="currentColor"/></svg>
+    </button>
+    <button class="tool-btn" id="btnFullscreen" title="Fullscreen">
+      <svg viewBox="0 0 24 24" width="17" height="17"><path d="M4 9 V4 H9 M20 9 V4 H15 M4 15 V20 H9 M20 15 V20 H15" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+
+    <div class="tool-sep"></div>
+
+    <div class="tool-more-wrap">
+      <button class="tool-btn" id="btnMore" title="More options">
+        <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/></svg>
+      </button>
+      <div class="more-menu" id="moreMenu">
+        <button class="more-item" id="btnRotate" aria-pressed="false">
+          <svg viewBox="0 0 24 24" width="15" height="15"><path d="M20 12 A8 8 0 1 1 16.9 5.6" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/><path d="M20 4 L20 12 L12 12" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          Auto-rotate
+        </button>
+        <button class="more-item" id="btnReset">
+          <svg viewBox="0 0 24 24" width="15" height="15"><path d="M4 4 L4 10 L10 10" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 15 A8 8 0 1 0 6 6" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>
+          Reset view
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div id="vrModal" class="modal-backdrop">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="vrModalTitle">
+      <div class="modal-header">
+        <span id="vrModalTitle">View space in VR</span>
+        <button id="vrModalClose" class="modal-close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <svg class="vr-headset-icon" viewBox="0 0 64 40" width="88" height="55">
+          <rect x="2" y="6" width="60" height="28" rx="14" fill="none" stroke="var(--brass)" stroke-width="2"/>
+          <circle cx="20" cy="20" r="8" fill="none" stroke="var(--brass)" stroke-width="2"/>
+          <circle cx="44" cy="20" r="8" fill="none" stroke="var(--brass)" stroke-width="2"/>
+          <path d="M28 20 H36" stroke="var(--brass)" stroke-width="2"/>
+        </svg>
+        <p id="vrModalText" class="modal-text">Checking your browser for VR support…</p>
+        <p id="vrModalSub" class="modal-subtext"></p>
+      </div>
+      <div class="modal-actions">
+        <a id="vrLearnMore" class="modal-btn modal-btn-ghost" href="https://immersiveweb.dev/" target="_blank" rel="noopener">Learn more</a>
+        <button id="vrEnterBtn" class="modal-btn modal-btn-solid" disabled>Enter VR</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="shareModal" class="modal-backdrop">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle">
+      <div class="modal-header">
+        <span id="shareModalTitle">Share</span>
+        <button id="shareModalClose" class="modal-close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body modal-body-share">
+        <div class="share-icons">
+          <a class="share-icon" id="shareFacebook" href="#" target="_blank" rel="noopener" title="Facebook">
+            <svg viewBox="0 0 24 24" width="17" height="17"><path d="M15 8.5h2.5V5.3c-.4-.05-2-.2-3-.2-3 0-4.5 1.85-4.5 4.5v2.4H7v3.5h3v8.5h3.5V15.5h2.9l.5-3.5h-3.4V10c0-1 .3-1.5 1.5-1.5Z" fill="currentColor"/></svg>
+          </a>
+          <a class="share-icon" id="shareX" href="#" target="_blank" rel="noopener" title="X">
+            <svg viewBox="0 0 24 24" width="16" height="16"><path d="M3 3 L21 21 M21 3 L3 21" stroke="currentColor" stroke-width="2"/></svg>
+          </a>
+          <a class="share-icon" id="shareLinkedIn" href="#" target="_blank" rel="noopener" title="LinkedIn">
+            <svg viewBox="0 0 24 24" width="16" height="16"><rect x="3" y="9" width="4" height="12" fill="currentColor"/><circle cx="5" cy="4.5" r="2.2" fill="currentColor"/><path d="M11 9h4v2c.7-1.3 2-2.4 4.2-2.4 3.3 0 4.8 2 4.8 5.8V21h-4v-6c0-1.6-.6-2.7-2-2.7-1.1 0-1.7.8-2 1.5-.1.3-.1.7-.1 1.1V21h-4Z" fill="currentColor"/></svg>
+          </a>
+          <a class="share-icon" id="shareEmail" href="#" title="Email">
+            <svg viewBox="0 0 24 24" width="17" height="17"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4 6.5 L12 13 L20 6.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+          </a>
+        </div>
+        <div class="share-link-row">
+          <input id="shareLinkInput" class="share-link-input" type="text" readonly />
+          <button id="shareCopyBtn" class="modal-btn modal-btn-solid share-copy-btn">Copy</button>
+        </div>
+        <p class="modal-subtext share-note">This link only works while the local server on this computer is running — host the folder online to share it with people elsewhere.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- First-run hint -->
+  <div id="hint">
+    <div class="hint-inner">
+      <div class="hint-row"><b>Drag</b><span>Orbit the model</span></div>
+      <div class="hint-row"><b>Scroll</b><span>Zoom in / out</span></div>
+      <div class="hint-row"><b>Walk mode</b><span>Drag to look around · click anywhere to move there</span></div>
+      <button id="hintClose">Got it</button>
+    </div>
+  </div>
+
+  <!-- Measure readout toast -->
+  <div id="measureToast"></div>
+  <button id="clearMeasurements">Clear measurements</button>
+
+  <div id="walkHint">
+    <svg viewBox="0 0 24 24" width="14" height="14"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/></svg>
+    Click anywhere to move · drag to look around
+  </div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "./assets/js/three.module.min.js"
+    }
+  }
+  </script>
+  <script type="module" src="assets/js/app.js"></script>
+</body>
+</html>
