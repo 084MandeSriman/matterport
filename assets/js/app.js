@@ -8,13 +8,15 @@ import { RoomEnvironment } from './environments/RoomEnvironment.js';
 ============================================================ */
 const viewportEl = document.getElementById('viewport');
 
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const isMobile = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth <= 768;
+
+const renderer = new THREE.WebGLRenderer({ antialias: !isMobile, powerPreference: 'high-performance' });
+renderer.setPixelRatio(isMobile ? Math.min(window.devicePixelRatio, 1.5) : Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
-renderer.shadowMap.enabled = true;
+renderer.shadowMap.enabled = !isMobile;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.xr.enabled = true;
 viewportEl.appendChild(renderer.domElement);
@@ -32,8 +34,8 @@ const hemi = new THREE.HemisphereLight(0xf4f1ea, 0x2a2e35, 0.6);
 scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xffffff, 1.4);
 sun.position.set(8, 12, 6);
-sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.castShadow = !isMobile;
+sun.shadow.mapSize.set(isMobile ? 512 : 2048, isMobile ? 512 : 2048);
 sun.shadow.camera.near = 0.5;
 sun.shadow.camera.far = 60;
 sun.shadow.camera.left = -20;
@@ -126,10 +128,12 @@ gltfLoader.load(
     frameOrbitCamera();
     frameOrthoCamera();
     positionWalkStart();
-    generateNavSpots();
     initFurnitureToggle();
 
     loaderEl.classList.add('hidden');
+    // Defer nav-spot generation so the loader disappears immediately
+    // and the heavy raycast grid runs after the first frame is painted
+    setTimeout(generateNavSpots, 0);
   },
   (xhr) => {
     if (xhr.total) {
@@ -203,7 +207,9 @@ function isFloorHit(hit) {
 function generateNavSpots() {
   const downRay = new THREE.Raycaster();
   downRay.far = modelSize.y + 4;
-  const step = Math.max(Math.min(modelSize.x, modelSize.z) / 26, 0.25);
+  // Coarser grid on mobile — fewer raycasts = faster post-load
+  const gridDivisions = isMobile ? 14 : 26;
+  const step = Math.max(Math.min(modelSize.x, modelSize.z) / gridDivisions, 0.25);
   const candidates = [];
 
   for (let x = modelBounds.min.x + step / 2; x <= modelBounds.max.x; x += step) {
@@ -223,7 +229,7 @@ function generateNavSpots() {
     if (kept.every((k) => k.distanceTo(p) >= minSpacing)) kept.push(p);
   }
 
-  const ringGeo = new THREE.RingGeometry(0.16, 0.22, 32);
+  const ringGeo = new THREE.RingGeometry(0.16, 0.22, isMobile ? 20 : 32);
   ringGeo.rotateX(-Math.PI / 2);
   const dotGeo = new THREE.CircleGeometry(0.055, 20);
   dotGeo.rotateX(-Math.PI / 2);
