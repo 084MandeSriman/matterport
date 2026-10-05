@@ -359,8 +359,8 @@ window.addEventListener('pointermove', (e) => {
     const dx = e.clientX - dragStart.x;
     const dy = e.clientY - dragStart.y;
     if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragMoved = true;
-    yaw -= dx * LOOK_SENS;
-    pitch = THREE.MathUtils.clamp(pitch - dy * LOOK_SENS, -1.3, 1.3);
+    yaw += dx * LOOK_SENS;
+    pitch = THREE.MathUtils.clamp(pitch + dy * LOOK_SENS, -1.3, 1.3);
     applyLookRotation();
     dragStart = { x: e.clientX, y: e.clientY };
     return;
