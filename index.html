@@ -4,25 +4,11 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>Appartement — Interactive Walkthrough</title>
-<link rel="stylesheet" href="assets/css/style.css" />
+<link rel="preload" href="assets/exterior.bin" as="fetch" crossorigin fetchpriority="high" />
+<link rel="preload" href="assets/appartement.glb" as="fetch" crossorigin />
+<link rel="stylesheet" href="assets/css/style.css?v=responsive-1" />
 </head>
 <body>
-
-  <!-- Loading screen -->
-  <div id="loader">
-    <div class="loader-frame">
-      <svg class="loader-mark" viewBox="0 0 120 120" width="72" height="72">
-        <rect x="4" y="4" width="112" height="112" fill="none" stroke="var(--brass)" stroke-width="1" opacity="0.25"/>
-        <circle cx="60" cy="60" r="52" fill="none" stroke="var(--line-dim)" stroke-width="1"/>
-        <path id="loaderRing" d="M60 8 A52 52 0 1 1 59.9 8" fill="none" stroke="var(--brass)" stroke-width="1.5"/>
-        <circle cx="60" cy="60" r="3" fill="var(--brass)"/>
-      </svg>
-      <div class="loader-title">APPARTEMENT</div>
-      <div class="loader-sub" id="loaderSub">PREPARING WALKTHROUGH</div>
-      <div class="loader-bar"><div class="loader-bar-fill" id="loaderFill"></div></div>
-      <div class="loader-pct" id="loaderPct">0%</div>
-    </div>
-  </div>
 
   <!-- 3D canvas mounts here -->
   <div id="viewport"></div>
@@ -44,13 +30,16 @@
     </div>
 
     <div class="floor-selector" id="floorSelector">
-      <button id="floorSelectorBtn" class="floor-selector-btn">
+      <button id="floorSelectorBtn" disabled class="floor-selector-btn">
         <svg viewBox="0 0 24 24" width="13" height="13"><path d="M12 3 L21 8 L12 13 L3 8 Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M3 12 L12 17 L21 12 M3 16 L12 21 L21 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
-        <span id="floorSelectorLabel">Floor 1</span>
+        <span id="floorSelectorLabel">Ground floor</span>
         <svg viewBox="0 0 24 24" width="11" height="11"><path d="M6 9 L12 15 L18 9" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
       <div class="floor-selector-menu" id="floorSelectorMenu">
-        <button class="floor-option active" data-floor="0">Floor 1<svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 13 L10 18 L19 7" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button class="floor-option" data-floor="3">Parking<svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 13 L10 18 L19 7" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button class="floor-option active" data-floor="0">Ground floor<svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 13 L10 18 L19 7" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button class="floor-option" data-floor="1">First floor<svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 13 L10 18 L19 7" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button class="floor-option" data-floor="2">Roof terrace<svg viewBox="0 0 24 24" width="13" height="13"><path d="M5 13 L10 18 L19 7" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </div>
     </div>
   </header>
@@ -68,7 +57,7 @@
   </div>
 
   <!-- Bottom-center Matterport-style pill toolbar -->
-  <div id="toolbar">
+  <div id="toolbar" inert>
     <button class="tool-btn" id="btnPlay" title="Play guided tour" aria-pressed="false">
       <svg viewBox="0 0 24 24" width="16" height="16" id="playIcon"><path d="M7 5 L19 12 L7 19 Z" fill="currentColor"/></svg>
       <svg viewBox="0 0 24 24" width="16" height="16" id="pauseIcon" style="display:none"><rect x="6" y="5" width="4" height="14" fill="currentColor"/><rect x="14" y="5" width="4" height="14" fill="currentColor"/></svg>
@@ -91,7 +80,7 @@
     <button class="tool-btn" id="btnMeasure" title="Measure distance" aria-pressed="false">
       <svg viewBox="0 0 24 24" width="17" height="17"><path d="M3 17 L17 3 M3 17 L3 12 M3 17 L8 17 M17 3 L12 3 M17 3 L17 8" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </button>
-    <button class="tool-btn" id="btnFurniture" title="Hide furniture" aria-pressed="false">
+    <button class="tool-btn" id="btnFurniture" disabled title="Hide furniture" aria-pressed="false">
       <svg viewBox="0 0 24 24" width="17" height="17"><path d="M4 11 V19 M20 11 V19 M4 14 H20 M6 14 V9 A2 2 0 0 1 8 7 H16 A2 2 0 0 1 18 9 V14" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </button>
 
@@ -179,23 +168,13 @@
     </div>
   </div>
 
-  <!-- First-run hint -->
-  <div id="hint">
-    <div class="hint-inner">
-      <div class="hint-row"><b>Drag</b><span>Orbit the model</span></div>
-      <div class="hint-row"><b>Scroll</b><span>Zoom in / out</span></div>
-      <div class="hint-row"><b>Walk mode</b><span>Drag to look around · click anywhere to move there</span></div>
-      <button id="hintClose">Got it</button>
-    </div>
-  </div>
-
   <!-- Measure readout toast -->
   <div id="measureToast"></div>
   <button id="clearMeasurements">Clear measurements</button>
 
   <div id="walkHint">
     <svg viewBox="0 0 24 24" width="14" height="14"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/></svg>
-    Click anywhere to move · drag to look around
+    Click steps to reach the next landing · drag to look around
   </div>
 
   <script type="importmap">
@@ -205,6 +184,6 @@
     }
   }
   </script>
-  <script type="module" src="assets/js/app.js"></script>
+  <script type="module" src="assets/js/app.js?v=responsive-1"></script>
 </body>
 </html>

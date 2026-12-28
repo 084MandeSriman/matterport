@@ -1,6 +1,8 @@
 import * as THREE from 'three';
+import { buildPlanWalls } from './planWalls.js';
 import { OrbitControls } from './controls/OrbitControls.js';
 import { GLTFLoader } from './GLTFLoader.js';
+import { MeshoptDecoder } from './meshopt_decoder.module.js';
 import { RoomEnvironment } from './environments/RoomEnvironment.js';
 
 /* ============================================================
@@ -15,24 +17,28 @@ renderer.setPixelRatio(isMobile ? Math.min(window.devicePixelRatio, 1.5) : Math.
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
+renderer.toneMappingExposure = 0.55;
 renderer.shadowMap.enabled = !isMobile;
+renderer.shadowMap.autoUpdate = false;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.xr.enabled = true;
 viewportEl.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x14171c);
+const planWalls = new THREE.Group();
+scene.add(planWalls);
 scene.fog = new THREE.Fog(0x14171c, 30, 90);
 
 // Environment lighting for realistic PBR materials
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.55;
 
 // Key + fill lights
-const hemi = new THREE.HemisphereLight(0xf4f1ea, 0x2a2e35, 0.6);
+const hemi = new THREE.HemisphereLight(0xf4f1ea, 0x2a2e35, 0.35);
 scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+const sun = new THREE.DirectionalLight(0xfff4e5, 0.85);
 sun.position.set(8, 12, 6);
 sun.castShadow = !isMobile;
 sun.shadow.mapSize.set(isMobile ? 512 : 2048, isMobile ? 512 : 2048);
@@ -79,27 +85,125 @@ planControls.enabled = false;
 /* ============================================================
    Loading model
 ============================================================ */
-const loaderEl = document.getElementById('loader');
-const loaderFill = document.getElementById('loaderFill');
-const loaderPct = document.getElementById('loaderPct');
-const loaderRing = document.getElementById('loaderRing');
-
 let modelRoot = null;
 let modelBounds = new THREE.Box3();
 let modelCenter = new THREE.Vector3();
 let modelSize = new THREE.Vector3();
-let floorY = 0;
+// Finished slab elevations in appartement.glb, in metres. The upper level is split.
+const floors = [
+  { markers: [[4,-6.15],[6,-4.7],[4.55,-8.7],[1.4,-9],[3.55,-11],[1.7,-13.7],[4,-13.7]],
+    heights: [1.283], start: [3.535, -8.03], yaw: -0.6 },
+  { markers: [[1.5,-3.5],[5.55,-3.5],[2.73,-6.14],[2.73,-9.57],[1.45,-12.45],[3.85,-12],[5.7,-14]],
+    heights: [5.372, 5.016], start: [1.5, -3.5], yaw: -1.15,
+    rear: { start: [3.5, -12], yaw: 0 } },
+  { markers: [[3.5,-3.6],[4.7,-7],[2.85,-9.57],[4,-13.3]],
+    heights: [8.395], start: [2.73, -9.57], yaw: -1.57 }
+];
+// Intermediate platforms have their own walkable elevation. The first
+// opens into the split-level bedroom beside the lower staircase.
+const landings = [2.705, 4.305, 6.083, 7.683].map((height, i) => ({
+  heights: [height], start: [0.8, i % 2 ? -9.57 : -6.14],
+  yaw: i % 2 ? -2.35 : 0, markers: i === 0 ? [[0.8,-6.14],[0.85,-4.65],[1.6,-2.4]] : []
+}));
+const parking = { heights: [0.127], start: [6.23,-0.85], yaw: 0,
+  markers: [[2.6,-2.5],[4,-1.15],[6.23,-0.85]] };
+const bedroom = landings[0];
+const walkLevels = [...floors, ...landings, parking];
+let floor = floors[0];
+let entry = floor;
+const walkRay = new THREE.Raycaster();
+function floorBelow(x, z) {
+  walkRay.set(new THREE.Vector3(x, floor.heights[0] + 1.65, z), new THREE.Vector3(0, -1, 0));
+  walkRay.far = 2.2;
+  const hit = walkRay.intersectObjects(floor.targets, false)[0];
+  return hit && isFloorHit(hit) ? hit.point : null;
+}
 
 const raycastTargets = [];
-const furnitureMeshes = [];
-const FURNITURE_KEYWORDS = /meuble|furniture|lit\b|bed|sofa|chair|cadeira|table|mesa|armario|wardrobe|closet/i;
+// Source handles exported in appartement.glb. Multi-material pieces inherit
+// the handle from their parent, including unnamed table and chair parts.
+const furnitureMeshes = new Set();
+const furnitureRanges = [
+  [899, 900], [5805, 5806], // dressing stools
+  [2373, 2442], // dining chairs, table, place settings and centrepiece
+  [3691, 3711], // both sections of the sofa
+  [3808, 3937], [4058, 4087], // upholstered bed, rug and bedside units
+  [4165, 4234], // walnut bedroom suite
+  [4523, 4558], [4580, 4733] // stone bedroom suite and bedside objects
+];
+
+function isFurniture(mesh) {
+  for (let node = mesh; node; node = node.parent) {
+    const id = node.userData.sourceHandle;
+    if (id != null && furnitureRanges.some(([first, last]) => id >= first && id <= last)) return true;
+  }
+  return false;
+}
+
+// Render a small shell of this apartment while the complete GLB is decoding.
+// The preview is optional and never blocks the full loader.
+let preview = null;
+async function showExterior() {
+  if (!window.DecompressionStream) return;
+  const response = await fetch('assets/exterior.bin');
+  if (!response.ok || modelRoot) return;
+  const bytes = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  if (modelRoot) return;
+  const result = await new GLTFLoader().parseAsync(bytes, 'assets/');
+  if (modelRoot) return;
+  preview = result.scene;
+  scene.add(preview);
+  modelBounds.setFromObject(preview);
+  modelBounds.getCenter(modelCenter);
+  modelBounds.getSize(modelSize);
+  frameOrbitCamera();
+}
+showExterior().catch(() => { /* The full model loads independently. */ });
+
+// Keep the shader's light count fixed as the camera moves. The source
+// fixtures have limited range, so nearby lights matter most in Walk mode.
+const spotFixtures = [], pointFixtures = [];
+const lastLightPosition = new THREE.Vector3(Infinity, Infinity, Infinity);
+function updateFixtures() {
+  const focus = currentMode === 'walk' ? perspCamera.position :
+    currentMode === 'plan' ? planControls.target : orbitControls.target;
+  if (focus.distanceToSquared(lastLightPosition) < 0.36) return;
+  lastLightPosition.copy(focus);
+  for (const fixtures of [spotFixtures, pointFixtures]) {
+    const limit = fixtures === spotFixtures ? 12 : 4;
+    for (const fixture of fixtures) fixture.distanceSq = focus.distanceToSquared(fixture.position);
+    fixtures.sort((a, b) => a.distanceSq - b.distanceSq);
+    fixtures.forEach(({ light }, i) => { light.visible = i < limit; });
+  }
+}
 
 const gltfLoader = new GLTFLoader();
+gltfLoader.setMeshoptDecoder(MeshoptDecoder);
 gltfLoader.load(
   'assets/appartement.glb',
   (gltf) => {
     modelRoot = gltf.scene;
+    if (preview) {
+      scene.remove(preview);
+      preview.traverse(obj => {
+        if (!obj.isMesh) return;
+        obj.geometry.dispose();
+        obj.material.map?.dispose();
+        obj.material.dispose();
+      });
+      preview = null;
+    }
+    modelRoot.updateMatrixWorld(true);
+    renderer.shadowMap.needsUpdate = true;
     modelRoot.traverse((obj) => {
+      // Keep imported fixtures local so light doesn't accumulate across floors.
+      if (obj.isSpotLight || obj.isPointLight) {
+        const fixtures = obj.isSpotLight ? spotFixtures : pointFixtures;
+        fixtures.push({light: obj, position: new THREE.Vector3().setFromMatrixPosition(obj.matrixWorld)});
+        obj.intensity *= obj.isSpotLight ? 0.009 : 0.035;
+        obj.distance = obj.isSpotLight ? 4.2 : 2.8;
+        if (obj.isSpotLight) obj.penumbra = 0.65;
+      }
       if (obj.isMesh) {
         obj.castShadow = true;
         obj.receiveShadow = true;
@@ -107,127 +211,144 @@ gltfLoader.load(
         if (obj.material) {
           obj.material.side = THREE.FrontSide;
         }
-        // Walk up the node chain looking for a furniture-labeled ancestor
-        let p = obj;
-        while (p) {
-          if (p.name && FURNITURE_KEYWORDS.test(p.name)) {
-            furnitureMeshes.push(obj);
-            break;
-          }
-          p = p.parent;
-        }
+        if (isFurniture(obj)) furnitureMeshes.add(obj);
       }
     });
     scene.add(modelRoot);
 
-    modelBounds.setFromObject(modelRoot);
+    const bounds = raycastTargets.map(mesh => new THREE.Box3().setFromObject(mesh));
+    modelBounds.makeEmpty();
+    for (const box of bounds) modelBounds.union(box);
     modelBounds.getCenter(modelCenter);
     modelBounds.getSize(modelSize);
-    floorY = modelBounds.min.y;
-
+    for (const level of walkLevels) {
+      level.targets = raycastTargets.filter((mesh, i) =>
+        bounds[i].max.y >= Math.min(...level.heights) - 0.1 &&
+        bounds[i].min.y <= level.heights[0] + 1.65);
+    }
+    document.getElementById('floorSelectorBtn').disabled = false;
     frameOrbitCamera();
     frameOrthoCamera();
-    positionWalkStart();
     initFurnitureToggle();
 
-    loaderEl.classList.add('hidden');
-    // Defer nav-spot generation so the loader disappears immediately
-    // and the heavy raycast grid runs after the first frame is painted
-    setTimeout(generateNavSpots, 0);
+    document.getElementById('toolbar').inert = false;
+    showFloorSpots();
   },
-  (xhr) => {
-    if (xhr.total) {
-      const pct = Math.min(100, Math.round((xhr.loaded / xhr.total) * 100));
-      loaderFill.style.width = pct + '%';
-      loaderPct.textContent = pct + '%';
-      loaderRing.style.strokeDashoffset = String(327 - (327 * pct) / 100);
-    }
-  },
+  undefined,
   (err) => {
-    loaderPct.textContent = 'LOAD ERROR';
+    const message = document.createElement('p');
+    message.setAttribute('role', 'alert');
+    message.textContent = 'The apartment could not load. Refresh to try again.';
+    viewportEl.replaceChildren(message);
     console.error('GLB load failed', err);
   }
 );
 
-function frameOrbitCamera() {
-  const maxDim = Math.max(modelSize.x, modelSize.y, modelSize.z);
-  const dist = maxDim * 0.9 || 8;
-  perspCamera.position.set(
-    modelCenter.x + dist * 0.6,
-    modelCenter.y + dist * 0.45,
-    modelCenter.z + dist * 0.6
-  );
+function frameOrbitCamera(keepAngle = false) {
+  const direction = keepAngle
+    ? perspCamera.position.clone().sub(orbitControls.target).normalize()
+    : new THREE.Vector3(perspCamera.aspect < 0.8 ? 0.24 : 0.8, 0.54, 1).normalize();
+  const right = new THREE.Vector3().crossVectors(perspCamera.up, direction).normalize();
+  const up = new THREE.Vector3().crossVectors(direction, right);
+  const halfFov = Math.tan(THREE.MathUtils.degToRad(perspCamera.fov / 2));
+  const verticalSpace = Math.max(0.48, 1 - 2 * viewMargin() / window.innerHeight);
+  let distance = 0;
+  // Fit every bounding-box corner in perspective without stretching the building.
+  for (const x of [-.5,.5]) for (const y of [-.5,.5]) for (const z of [-.5,.5]) {
+    const corner = new THREE.Vector3(x,y,z).multiply(modelSize);
+    const span = Math.max(Math.abs(corner.dot(right)) / (perspCamera.aspect * .9),
+      Math.abs(corner.dot(up)) / verticalSpace);
+    distance = Math.max(distance, corner.dot(direction) + span / halfFov);
+  }
+  orbitControls.maxDistance = Math.max(60, distance * 1.3);
+  perspCamera.position.copy(modelCenter).addScaledVector(direction, distance);
   orbitControls.target.copy(modelCenter);
   orbitControls.update();
 }
 
+function viewMargin() {
+  return Math.min(window.innerHeight * .26, window.innerHeight <= 500 ? 72 : 94);
+}
+
+// Cut horizontally through the walls, above the furniture. Keep both
+// first-floor slab heights, but exclude the storey below the open gallery.
 function frameOrthoCamera() {
-  const pad = 1.15;
-  const halfW = Math.max(modelSize.x, modelSize.z) * 0.5 * pad;
-  orthoCamera.left = -halfW;
-  orthoCamera.right = halfW;
-  orthoCamera.top = halfW;
-  orthoCamera.bottom = -halfW;
-  orthoCamera.position.set(modelCenter.x, modelBounds.max.y + Math.max(modelSize.y, 2) * 4, modelCenter.z);
-  orthoCamera.near = 0.1;
-  orthoCamera.far = (modelBounds.max.y - modelBounds.min.y) * 6 + 20;
+  const aspect = window.innerWidth / window.innerHeight;
+  // Both wings belong to the same plan. The lower split bedroom is
+  // above the parking bay but belongs to the main living level.
+  const plan = floor === bedroom || floor === landings[1] ? floors[0] :
+    landings.includes(floor) ? floors[1] : floor;
+  const depth = modelSize.z;
+  const centerZ = modelCenter.z;
+  const halfH = Math.max(depth, modelSize.x / aspect) * 0.5;
+  const margin = viewMargin();
+  const height = halfH / (1 - 2 * margin / window.innerHeight);
+  orthoCamera.left = -height * aspect;
+  orthoCamera.right = height * aspect;
+  orthoCamera.top = height;
+  orthoCamera.bottom = -height;
+  orthoCamera.zoom = 1;
+
+  const cameraY = modelBounds.max.y + 2;
+  const bottom = plan === floors[0] || plan === parking ? 0.04 : Math.min(...plan.heights) - 0.09;
+  const cut = plan === floors[0] ? bedroom.heights[0] + 1.12 :
+    plan === parking ? 1.12 : Math.max(...plan.heights) + 1.12;
+  if (currentMode === 'plan') {
+    planWalls.clear();
+    if (!plan.wallCaps) {
+      plan.wallCaps = buildPlanWalls(raycastTargets, cut);
+      addPlanStairs(plan.wallCaps, plan);
+    }
+    planWalls.add(plan.wallCaps);
+  }
+  orthoCamera.near = cameraY - cut;
+  orthoCamera.far = cameraY - bottom;
+  orthoCamera.position.set(modelCenter.x, cameraY, centerZ);
+  planControls.target.set(modelCenter.x, bottom, centerZ);
   orthoCamera.updateProjectionMatrix();
-  planControls.target.set(modelCenter.x, 0, modelCenter.z);
   planControls.update();
+  orthoCamera.updateMatrixWorld();
 }
 
 function positionWalkStart() {
-  perspCamera.position.set(modelCenter.x, floorY + 1.65, modelCenter.z + modelSize.z * 0.15);
-  yaw = Math.PI;
-  pitch = 0;
-  perspCamera.quaternion.setFromEuler(new THREE.Euler(0, Math.PI, 0, 'YXZ'));
+  const [x, z] = entry.start;
+  perspCamera.position.set(x, (floorBelow(x, z)?.y ?? floor.heights[0]) + 1.65, z);
+  yaw = entry.yaw;
+  pitch = -0.19;
+  applyLookRotation();
 }
 let yaw = Math.PI;
 let pitch = 0;
 
 /* ============================================================
    Nav spots — Matterport-style click-to-move floor markers.
-   The model has no recorded scan positions, so we scan the floor
-   ourselves: cast rays straight down across a grid, keep the hits
-   that land on an upward-facing surface near floor level, then
-   thin them out to an evenly spaced set of walkable points.
+   Use measured X/Z positions near stair landings and open room areas.
 ============================================================ */
 const navGroup = new THREE.Group();
 scene.add(navGroup);
 let navSpots = []; // { position: Vector3, mesh: THREE.Mesh }
 
 function isFloorHit(hit) {
-  if (hit.point.y > floorY + 0.25) return false;
+  if (floor === parking && (hit.point.z < -5.4 || (hit.point.x > 5.1 && hit.point.z < -1.6))) return false;
+  if (!floor.heights.some(y => Math.abs(hit.point.y - y) < 0.10)) return false;
   if (!hit.face) return true;
   const nMatrix = new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld);
   const worldNormal = hit.face.normal.clone().applyMatrix3(nMatrix).normalize();
   return worldNormal.y > 0.55;
 }
 
+function showFloorSpots() {
+  if (hoveredSpot) hoveredSpot.userData.hoverTarget = 0;
+  hoveredSpot = null;
+  navGroup.clear();
+  const cacheKey = furnitureVisible ? 'furnishedSpots' : 'emptySpots';
+  navSpots = floor[cacheKey] ??= generateNavSpots();
+  for (const spot of navSpots) navGroup.add(spot.group);
+  navGroup.visible = currentMode === 'walk';
+}
+
 function generateNavSpots() {
-  const downRay = new THREE.Raycaster();
-  downRay.far = modelSize.y + 4;
-  // Coarser grid on mobile — fewer raycasts = faster post-load
-  const gridDivisions = isMobile ? 14 : 26;
-  const step = Math.max(Math.min(modelSize.x, modelSize.z) / gridDivisions, 0.25);
-  const candidates = [];
-
-  for (let x = modelBounds.min.x + step / 2; x <= modelBounds.max.x; x += step) {
-    for (let z = modelBounds.min.z + step / 2; z <= modelBounds.max.z; z += step) {
-      downRay.set(new THREE.Vector3(x, modelBounds.max.y + 2, z), new THREE.Vector3(0, -1, 0));
-      const hits = downRay.intersectObjects(raycastTargets, false);
-      if (hits.length && isFloorHit(hits[0])) {
-        candidates.push(hits[0].point.clone());
-      }
-    }
-  }
-
-  // Greedy spacing filter so dots read as discrete spots, not a solid grid
-  const minSpacing = Math.max(Math.min(modelSize.x, modelSize.z) * 0.11, 1.1);
-  const kept = [];
-  for (const p of candidates) {
-    if (kept.every((k) => k.distanceTo(p) >= minSpacing)) kept.push(p);
-  }
+  const kept = floor.markers.map(([x, z]) => floorBelow(x, z)).filter(Boolean);
 
   const ringGeo = new THREE.RingGeometry(0.16, 0.22, isMobile ? 20 : 32);
   ringGeo.rotateX(-Math.PI / 2);
@@ -241,23 +362,20 @@ function generateNavSpots() {
   hitGeo.rotateX(-Math.PI / 2);
   const hitMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
 
-  navSpots = kept.map((p) => {
+  return kept.map((p) => {
     const g = new THREE.Group();
     const ring = new THREE.Mesh(ringGeo, ringMat.clone());
     const dot = new THREE.Mesh(dotGeo, dotMat.clone());
     const hitArea = new THREE.Mesh(hitGeo, hitMat.clone());
     hitArea.position.y = 0.002;
     g.add(ring, dot, hitArea);
-    g.position.set(p.x, floorY + 0.012, p.z);
+    g.position.set(p.x, p.y + 0.012, p.z);
     g.renderOrder = 5;
     g.userData.basePos = p.clone();
     g.userData.hoverT = 0;
     g.userData.hoverTarget = 0;
-    navGroup.add(g);
     return { position: p, group: g };
   });
-
-  navGroup.visible = currentMode === 'walk';
 }
 
 /* ============================================================
@@ -269,7 +387,9 @@ let currentMode = 'orbit';
 const clock = new THREE.Clock();
 
 function setMode(mode) {
+  if (mode !== 'walk') { glide = null; walkStarted = false; }
   currentMode = mode;
+  planWalls.visible = mode === 'plan';
   stopTour();
   modeButtons.forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === mode);
@@ -296,6 +416,7 @@ function setMode(mode) {
     if (modelRoot) frameOrbitCamera();
   } else if (mode === 'plan') {
     activeCamera = orthoCamera;
+    if (modelRoot) frameOrthoCamera();
   } else if (mode === 'walk') {
     activeCamera = perspCamera;
     if (modelRoot && !walkStarted) { positionWalkStart(); walkStarted = true; }
@@ -304,8 +425,50 @@ function setMode(mode) {
 let walkStarted = false;
 
 modeButtons.forEach((btn) => {
-  btn.addEventListener('click', () => setMode(btn.dataset.mode));
+  btn.addEventListener('click', () => {
+    if (btn.dataset.mode === 'walk' && modelRoot) approachEntrance();
+    else setMode(btn.dataset.mode);
+  });
 });
+
+// Right-hand entrance beside the carport, in model coordinates.
+const entrance = new THREE.Vector3(6.23, 1.777, 0.35);
+function approachEntrance() {
+  const start = perspCamera.position.clone();
+  const rotation = perspCamera.quaternion.clone();
+  // A rear, overhead or indoor viewpoint has no clear line to the front.
+  if (currentMode !== 'orbit' || start.z < 0.2 || start.y > 16) {
+    start.set(7.3, 3.6, 9);
+    rotation.setFromRotationMatrix(new THREE.Matrix4().lookAt(
+      start, new THREE.Vector3(5.8, 2.5, -2), UP_AXIS));
+  }
+  selectLevel(3);
+  walkStarted = true;
+  setMode('walk');
+  showFloorSpots();
+  navGroup.visible = false;
+  const path = new THREE.CubicBezierCurve3(start,
+    new THREE.Vector3(start.x, start.y, Math.max(start.z, 6)),
+    new THREE.Vector3(entrance.x, entrance.y, 4.5), entrance);
+  glide = { entrancePath: path, rotation, t0: performance.now(), duration: 4800 };
+}
+
+function updateEntrance(t) {
+  const u = THREE.MathUtils.clamp(t, 0, 1);
+  // Spend the final part of the move easing towards the bottom step.
+  const progress = 1 - (1 - u) ** 3 * (1 + 3 * u);
+  const pos = glide.entrancePath.getPointAt(progress);
+  perspCamera.position.copy(pos);
+  perspCamera.lookAt(6.16, 1.04, -3.25);
+  perspCamera.quaternion.slerp(glide.rotation, 1 - THREE.MathUtils.smoothstep(u, 0, 0.5));
+  const view = new THREE.Euler().setFromQuaternion(perspCamera.quaternion, 'YXZ');
+  yaw = view.y;
+  pitch = view.x;
+  if (u >= 1) {
+    glide = null;
+    navGroup.visible = true;
+  }
+}
 
 /* ---- Free-roaming cursor hotspot: a white ring that follows the mouse
    across ANY surface (floor, wall, furniture) in Walk mode, oriented to
@@ -331,6 +494,8 @@ function placeCursorHotspot(hit) {
 let isDragging = false;
 let dragMoved = false;
 let dragStart = { x: 0, y: 0 };
+let walkPointer = null;
+let dragOrigin;
 const LOOK_SENS = 0.0035;
 
 function applyLookRotation() {
@@ -338,7 +503,10 @@ function applyLookRotation() {
 }
 
 renderer.domElement.addEventListener('pointerdown', (e) => {
-  if (currentMode !== 'walk' || measureActive) return;
+  if (currentMode !== 'walk' || measureActive || glide?.stairs || glide?.entrancePath) return;
+  if (!e.isPrimary || e.button !== 0) return;
+  walkPointer = e.pointerId;
+  dragOrigin = { x: e.clientX, y: e.clientY };
   isDragging = true;
   dragMoved = false;
   dragStart = { x: e.clientX, y: e.clientY };
@@ -353,12 +521,12 @@ const HOTSPOT_CURSOR_SVG =
 const HOTSPOT_CURSOR = `url("data:image/svg+xml;base64,${btoa(HOTSPOT_CURSOR_SVG)}") 14 14, pointer`;
 
 window.addEventListener('pointermove', (e) => {
-  if (currentMode !== 'walk') return;
+  if (currentMode !== 'walk' || !e.isPrimary) return;
 
   if (isDragging) {
     const dx = e.clientX - dragStart.x;
     const dy = e.clientY - dragStart.y;
-    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragMoved = true;
+    if (Math.hypot(e.clientX - dragOrigin.x, e.clientY - dragOrigin.y) > 6) dragMoved = true;
     yaw += dx * LOOK_SENS;
     pitch = THREE.MathUtils.clamp(pitch + dy * LOOK_SENS, -1.3, 1.3);
     applyLookRotation();
@@ -366,6 +534,7 @@ window.addEventListener('pointermove', (e) => {
     return;
   }
 
+  if (e.pointerType === 'touch' || e.target !== renderer.domElement) return;
   // Not dragging: check whether the cursor is over a nav spot (precise dot),
   // and separately raycast all geometry so the free hotspot ring can follow
   // the mouse across floor, walls, or furniture.
@@ -387,13 +556,18 @@ window.addEventListener('pointermove', (e) => {
   if (hoveredSpot) {
     cursorHotspot.visible = false;
   } else if (raycastTargets.length) {
-    const surfaceHits = raycaster.intersectObjects(raycastTargets, false);
+    const surfaceHits = raycaster.intersectObjects(visibleTargets, false);
     if (surfaceHits.length) placeCursorHotspot(surfaceHits[0]);
     else cursorHotspot.visible = false;
   }
 });
 
+window.addEventListener('pointercancel', (e) => {
+  if (walkPointer === e.pointerId) { walkPointer = null; isDragging = false; }
+});
 window.addEventListener('pointerup', (e) => {
+  if (walkPointer !== e.pointerId) return;
+  walkPointer = null;
   if (currentMode !== 'walk') { isDragging = false; return; }
   if (isDragging && !dragMoved) handleWalkClick(e);
   isDragging = false;
@@ -401,6 +575,7 @@ window.addEventListener('pointerup', (e) => {
 });
 
 function handleWalkClick(e) {
+  if (glide?.stairs) return;
   const rect = renderer.domElement.getBoundingClientRect();
   if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
   mouseNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -409,15 +584,15 @@ function handleWalkClick(e) {
 
   // Nav spots take priority — precise teleport to a marked dot
   const spotHits = raycaster.intersectObjects(navGroup.children, true);
-  if (spotHits.length) {
+  const hits = raycaster.intersectObjects(visibleTargets, false);
+  const hit = hits[0];
+  if (hit && followStairHit(hit)) return;
+  if (spotHits.length && (!hit || spotHits[0].distance <= hit.distance + 0.05)) {
     teleportTo(spotHits[0].object.parent.userData.basePos);
     return;
   }
 
-  if (raycastTargets.length === 0) return;
-  const hits = raycaster.intersectObjects(raycastTargets, false);
-  if (!hits.length) return;
-  const hit = hits[0];
+  if (!hit) return;
 
   if (isFloorHit(hit)) {
     teleportTo(hit.point);
@@ -434,10 +609,198 @@ function handleWalkClick(e) {
   toHit.normalize();
   const travel = Math.max(Math.min(dist - 0.6, dist * 0.85), Math.min(dist * 0.3, dist));
   const targetXZ = camXZ.addScaledVector(toHit, travel);
-  teleportTo(new THREE.Vector3(targetXZ.x, 0, targetXZ.y));
+  const destination = floorBelow(targetXZ.x, targetXZ.y);
+  if (destination) teleportTo(destination);
 }
 
 let glide = null; // { start, end, t0, duration }
+
+// Centre lines measured on the treads and landings in appartement.glb.
+// Each point is a foot position. Both flights turn twice around the stairwell.
+const stairPaths = [
+  [[3.95,1.283,-6.14],[3.44,1.283,-6.14],[3.14,1.55,-6.14],
+   [1.45,2.53,-6.14],[1.15,2.705,-6.14],[0.8,2.705,-6.14],
+   [0.8,2.705,-6.55],[0.8,2.88,-6.8],[0.8,4.13,-8.93],
+   [0.8,4.305,-9.26],[0.8,4.305,-9.57],[1.25,4.305,-9.57],
+   [1.46,4.48,-9.57],[2.37,5.016,-9.57],[2.73,5.016,-9.57]],
+  [[2.73,5.372,-6.14],[2.22,5.372,-6.14],[2.07,5.55,-6.14],
+   [1.45,5.905,-6.14],[1.15,6.083,-6.14],[0.8,6.083,-6.14],
+   [0.8,6.083,-6.55],[0.8,6.26,-6.8],[0.8,7.505,-8.93],
+   [0.8,7.683,-9.26],[0.8,7.683,-9.57],[1.25,7.683,-9.57],
+   [1.46,7.86,-9.57],[2.37,8.395,-9.57],[2.73,8.395,-9.57]]
+];
+const gallery = [[2.73,5.016,-9.57],[2.73,5.016,-7.05],
+  [2.73,5.194,-6.8],[2.73,5.372,-6.5],[2.73,5.372,-6.14]];
+
+// Project complete flights onto the cut plane, including treads that lie
+// above the cut or below the visible slab. Coordinates are in GLB metres.
+function addPlanStairs(group, plan) {
+  const tiles = [], outlines = [];
+  function tread(x1, z1, x2, z2) {
+    const a = [x1,0,z1], b = [x1,0,z2], c = [x2,0,z2], d = [x2,0,z1];
+    tiles.push(...a,...b,...c,...a,...c,...d);
+    outlines.push(...a,...b,...b,...c,...c,...d,...d,...a);
+  }
+  if (plan === parking || plan === floors[0]) {
+    const edges = [-1.59,-1.89,-2.19,-2.83,-3.12,-3.42,-3.73];
+    edges.slice(1).forEach((z,i) => tread(5.32,z,6.84,edges[i]));
+  }
+  if (plan !== parking) {
+    const count = plan === floors[0] ? 8 : 4;
+    for (let i = 0; i < count; i++)
+      tread(1 + i*.305,-6.65,1 + (i+1)*.305,-5.63);
+    tread(.29,-6.65,1,-5.63);
+    for (let i = 0; i < 8; i++)
+      tread(.29,-6.65-(i+1)*.305,1.31,-6.65-i*.305);
+    tread(.29,-10.05,1.31,-9.09);
+    for (let i = 0; i < 4; i++)
+      tread(1.31+i*.305,-10.05,1.31+(i+1)*.305,-9.09);
+    if (plan === floors[1]) tread(2.22,-6.95,3.24,-6.65);
+  }
+  function geometry(vertices) {
+    return new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  }
+  const style = { transparent: true, depthTest: false, depthWrite: false, toneMapped: false };
+  const fill = new THREE.Mesh(geometry(tiles), new THREE.MeshBasicMaterial({ ...style, color: 0xe5dfd5 }));
+  const lines = new THREE.LineSegments(geometry(outlines), new THREE.LineBasicMaterial({ ...style, color: 0x776e62 }));
+  fill.renderOrder = 22;
+  lines.renderOrder = 23;
+  group.add(fill, lines);
+}
+
+function followStairHit(hit) {
+  const p = hit.point;
+  if ((floor === parking || floor === floors[0]) && p.x > 5.3 &&
+      p.z < -1.53 && p.z > -3.67 && p.y <= 1.3) {
+    takeStairs(floor === parking ? 1 : -1);
+    return true;
+  }
+  // The bedroom threshold is on the first turn of the lower stairs.
+  if (floor === floors[0] && Math.abs(p.y - 2.695) < 0.05 &&
+      p.z > -5.64 && p.x < 5.32) {
+    takeStairs(1);
+    return true;
+  }
+  if (floor === parking) return false;
+  let obj = hit.object;
+  while (obj && obj.userData.sourceHandle == null) obj = obj.parent;
+  const id = obj?.userData.sourceHandle;
+  if (id === 1579 && floor === floors[1]) {
+    takeStairs(perspCamera.position.y - 1.65 < 5.2 ? 1 : -1);
+    return true;
+  }
+  const stairPart = [1042,1045,1046,1306,2076,2367,1049,1530,1551,1804,2059,2087].includes(id);
+  if (!stairPart && !/^stair(case|_2)_/i.test(obj?.name || '')) return false;
+  const delta = hit.point.y - (perspCamera.position.y - 1.65);
+  if (Math.abs(delta) < 0.02) return false;
+  takeStairs(Math.sign(delta));
+  return true;
+}
+
+function entranceSteps() {
+  return [[6.23,0.127,-1.52],[6.23,0.29,-1.82],[6.23,0.62,-2.54],
+    [6.23,0.95,-3.18],[6.23,1.283,-3.86],[6.23,1.283,-4.65]];
+}
+
+function useEntrance(up) {
+  const path = entranceSteps();
+  path.unshift([6.23,0.127,-0.85]);
+  if (!up) {
+    path.reverse();
+    if (perspCamera.position.z < -5.6) {
+      path.unshift([6.12,1.283,-6.14], [6.12,1.283,-5.55]);
+    }
+  }
+  rideStairs(path, up ? 0 : 3, false);
+}
+
+// One transition per click. The gallery connects two distinct landing heights.
+const stops = [floors[0], landings[0], landings[1], floors[1],
+  floors[1], landings[2], landings[3], floors[2]];
+function splitFlight(path) {
+  return [path.slice(0, 6), path.slice(5, 11), path.slice(10)];
+}
+const flights = [...splitFlight(stairPaths[0]), gallery, ...splitFlight(stairPaths[1])];
+
+function takeStairs(direction) {
+  if (glide?.stairs || glide?.entrancePath) return;
+  if (currentMode !== 'walk') setMode('walk');
+  const feet = perspCamera.position.y - 1.65;
+  if (floor === parking) return direction > 0 ? useEntrance(true) : undefined;
+  if (floor === floors[0] && direction < 0) return useEntrance(false);
+  const from = floor === floors[1] && feet > 5.2 ? 4 : stops.indexOf(floor);
+  const to = from + direction;
+  if (!stops[to]) return;
+  const path = [...flights[Math.min(from, to)]];
+  if (direction < 0) path.reverse();
+  if (from === 0 && perspCamera.position.z > -5.6) {
+    path.unshift([6.12,1.283,-5.55], [6.12,1.283,-6.14]);
+  }
+  if (floor === bedroom && perspCamera.position.z > -4.9) {
+    path.unshift([0.85,2.692,-4.65], [0.82,2.695,-5.48]);
+  }
+  const target = floors.indexOf(stops[to]);
+  rideStairs(path, target, to === 3);
+  glide.stop = to;
+  glide.direction = direction;
+}
+
+function rideStairs(path, target, rear) {
+  stopTour();
+  floorSelector.classList.remove('open');
+  cursorHotspot.visible = false;
+  navGroup.visible = false;
+  const points = path.map(([x,y,z]) => new THREE.Vector3(x,y + 1.65,z));
+  const start = perspCamera.position.clone();
+  // Approach nearby steps continuously. From distant rooms begin at the
+  // landing instead of moving the camera through intervening walls.
+  const distance = start.distanceTo(points[0]);
+  if (distance > 0.1 && distance < 2.8) points.unshift(start);
+  const stairs = new THREE.CatmullRomCurve3(points);
+  glide = { stairs, target, rear, yaw, heading: yaw, pitch, t0: performance.now(),
+    duration: stairs.getLength() * 760 };
+}
+
+function updateStairs(t) {
+  const { stairs, target, rear } = glide;
+  const u = THREE.MathUtils.clamp(t, 0, 1);
+  const progress = 2 * u - u * u;
+  const pos = stairs.getPointAt(progress);
+  const look = stairs.getPointAt(Math.min(1, progress + 0.065))
+    .sub(stairs.getPointAt(Math.max(0, progress - 0.025)));
+  const blend = THREE.MathUtils.smoothstep(u, 0, 0.12);
+  const angle = Math.atan2(-look.x, -look.z) - glide.heading;
+  glide.heading += Math.atan2(Math.sin(angle), Math.cos(angle));
+  yaw = THREE.MathUtils.lerp(glide.yaw, glide.heading, blend);
+  pitch = THREE.MathUtils.lerp(glide.pitch,
+    -0.24 + 0.68 * Math.atan2(look.y, Math.hypot(look.x, look.z)), blend);
+  perspCamera.position.copy(pos);
+  applyLookRotation();
+  const platform = stops[glide.stop];
+  const index = landings.indexOf(platform);
+  if (index >= 0) {
+    // Turn away from the corner so the visitor can see the available paths.
+    const facing = index % 2 ? -2.35 : (index === 0 && glide.direction > 0 ? -2.85 : -0.78);
+    const turn = facing - yaw;
+    const settle = THREE.MathUtils.smoothstep(u, 0.58, 1);
+    yaw += Math.atan2(Math.sin(turn), Math.cos(turn)) * settle;
+    pitch = THREE.MathUtils.lerp(pitch, -0.32, settle);
+    applyLookRotation();
+  }
+  if (u < 1) return;
+  glide = null;
+  if (platform === bedroom) {
+    selectLevel(0);
+    floor = entry = bedroom;
+  } else if (index >= 0) {
+    floor = entry = platform;
+    for (const opt of floorOptions) opt.classList.remove('active');
+    document.getElementById('floorSelectorLabel').textContent = 'Landing ' + (index + 1);
+  } else {
+    selectLevel(target, rear);
+  }
+  showFloorSpots();
+}
 
 function easeInOutCubic(t) {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
@@ -445,7 +808,12 @@ function easeInOutCubic(t) {
 
 function teleportTo(point) {
   const start = perspCamera.position.clone();
-  const end = new THREE.Vector3(point.x, floorY + 1.65, point.z);
+  const end = new THREE.Vector3(point.x, point.y + 1.65, point.z);
+  // A click across the split level ends at the connecting landing.
+  if (floor === floors[1] && Math.abs(end.y - start.y) > 0.2) {
+    takeStairs(Math.sign(end.y - start.y));
+    return;
+  }
   const dist = start.distanceTo(end);
   const duration = THREE.MathUtils.clamp(dist * 260, 380, 1500);
   glide = { start, end, t0: performance.now(), duration };
@@ -454,6 +822,8 @@ function teleportTo(point) {
 function updateGlide() {
   if (!glide) return;
   const t = (performance.now() - glide.t0) / glide.duration;
+  if (glide.entrancePath) return updateEntrance(t);
+  if (glide.stairs) return updateStairs(t);
   if (t >= 1) {
     perspCamera.position.copy(glide.end);
     glide = null;
@@ -536,7 +906,7 @@ function updateMeasureLabels() {
   for (const m of measurements) {
     mid.addVectors(m.a, m.b).multiplyScalar(0.5);
     const projected = mid.clone().project(activeCamera);
-    const visible = projected.z < 1;
+    const visible = projected.z >= -1 && projected.z <= 1;
     if (!visible) { m.labelEl.style.display = 'none'; continue; }
     m.labelEl.style.display = 'block';
     m.labelEl.style.left = ((projected.x * 0.5 + 0.5) * window.innerWidth) + 'px';
@@ -556,10 +926,13 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   mouseNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
   mouseNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(mouseNDC, activeCamera);
-  const hits = raycaster.intersectObjects(raycastTargets, false);
+  const hits = raycaster.intersectObjects(visibleTargets, false);
   if (hits.length === 0) return;
 
-  const point = hits[0].point.clone();
+  const selectedHit = hits.find(hit => currentMode !== 'plan' ||
+    (hit.distance >= orthoCamera.near && hit.distance <= orthoCamera.far));
+  if (!selectedHit) return;
+  const point = selectedHit.point.clone();
   const dotGeo = new THREE.SphereGeometry(Math.max(modelSize.length() * 0.003, 0.02), 12, 12);
   const dotMat = new THREE.MeshBasicMaterial({ color: 0x5fb4c4 });
   const dot = new THREE.Mesh(dotGeo, dotMat);
@@ -595,8 +968,13 @@ btnRotate.addEventListener('click', () => {
 document.getElementById('btnReset').addEventListener('click', () => {
   if (!modelRoot) return;
   if (currentMode === 'orbit') frameOrbitCamera();
-  else if (currentMode === 'plan') { planControls.target.set(modelCenter.x, 0, modelCenter.z); frameOrthoCamera(); }
-  else if (currentMode === 'walk') { positionWalkStart(); applyLookRotation(); }
+  else if (currentMode === 'plan') frameOrthoCamera();
+  else if (currentMode === 'walk') {
+    stopTour();
+    glide = null;
+    navGroup.visible = true;
+    positionWalkStart();
+  }
 });
 
 document.getElementById('btnFullscreen').addEventListener('click', () => {
@@ -669,73 +1047,79 @@ vrEnterBtn.addEventListener('click', async () => {
 
 /* ============================================================
    Show / hide furniture
-   Note: this glTF only tags one object with a furniture-style
-   name (the bedroom bed group); everything else — sofa, dining
-   table, kitchen counters — is baked into the same per-room mesh
-   as the walls and floor, so it can't be isolated. The toggle
-   below hides whatever it can identify; it's written generically
-   so it picks up more pieces automatically if you ever swap in a
-   model that keeps furniture as separate objects.
 ============================================================ */
 const btnFurniture = document.getElementById('btnFurniture');
 let furnitureVisible = true;
+let visibleTargets = raycastTargets;
+let emptyTargets;
 
 function initFurnitureToggle() {
-  if (!btnFurniture) return;
-  furnitureMeshes.forEach((m) => { m.material = m.material.clone(); m.material.transparent = true; });
-  if (furnitureMeshes.length === 0) {
-    btnFurniture.disabled = true;
-    btnFurniture.title = 'No separately-tagged furniture objects found in this model';
-    btnFurniture.style.opacity = 0.35;
-    btnFurniture.style.cursor = 'not-allowed';
+  emptyTargets = raycastTargets.filter(mesh => !furnitureMeshes.has(mesh));
+  for (const level of walkLevels) {
+    level.furnishedTargets = level.targets;
+    level.emptyTargets = level.targets.filter(mesh => !furnitureMeshes.has(mesh));
   }
+  btnFurniture.disabled = furnitureMeshes.size === 0;
 }
 
-let furnitureFade = null; // { t0, duration, to }
-
-btnFurniture?.addEventListener('click', () => {
-  if (furnitureMeshes.length === 0) return;
+btnFurniture.addEventListener('click', () => {
+  if (!furnitureMeshes.size) return;
   furnitureVisible = !furnitureVisible;
-  if (furnitureVisible) furnitureMeshes.forEach((m) => { m.visible = true; });
-  furnitureFade = { t0: performance.now(), duration: 700, to: furnitureVisible };
+  renderer.shadowMap.needsUpdate = true;
+  for (const mesh of furnitureMeshes) mesh.visible = furnitureVisible;
+
+  // Three.js raycasts include invisible meshes. Keep picking, measurements
+  // and both floors' walkable surfaces in sync with the displayed scene.
+  visibleTargets = furnitureVisible ? raycastTargets : emptyTargets;
+  for (const level of walkLevels) {
+    level.targets = furnitureVisible ? level.furnishedTargets : level.emptyTargets;
+  }
+  stopTour();
+  if (!glide?.stairs && !glide?.entrancePath) glide = null;
+  cursorHotspot.visible = false;
+  showFloorSpots();
+  if (glide?.stairs || glide?.entrancePath) navGroup.visible = false;
   btnFurniture.classList.toggle('active', !furnitureVisible);
   btnFurniture.setAttribute('aria-pressed', String(!furnitureVisible));
   btnFurniture.title = furnitureVisible ? 'Hide furniture' : 'Show furniture';
 });
 
-function updateFurnitureFade() {
-  if (!furnitureFade) return;
-  const p = Math.min((performance.now() - furnitureFade.t0) / furnitureFade.duration, 1);
-  const eased = easeInOutCubic(p);
-  const opacity = furnitureFade.to ? eased : 1 - eased;
-  furnitureMeshes.forEach((m) => { m.material.opacity = opacity; });
-  if (p >= 1) {
-    if (!furnitureFade.to) furnitureMeshes.forEach((m) => { m.visible = false; });
-    furnitureFade = null;
-  }
-}
-
 /* ============================================================
-   First-run hint
-============================================================ */
-const hintEl = document.getElementById('hint');
-document.getElementById('hintClose').addEventListener('click', () => hintEl.classList.add('hidden'));
-
-/* ============================================================
-   Floor selector — this apartment is a single floor, so there's
-   only one entry, but it's wired up generically (data-floor
-   attributes) so more floors could be added later.
+   Floor selector
 ============================================================ */
 const floorSelector = document.getElementById('floorSelector');
 document.getElementById('floorSelectorBtn').addEventListener('click', (e) => {
   e.stopPropagation();
+  moreMenu.classList.remove('open');
   floorSelector.classList.toggle('open');
 });
-document.querySelectorAll('.floor-option').forEach((opt) => {
+const floorOptions = document.querySelectorAll('.floor-option[data-floor]');
+
+function selectLevel(index, rear = false) {
+  floor = index === 3 ? parking : floors[index];
+  entry = rear ? floor.rear : floor;
+  for (const opt of floorOptions) {
+    const selected = Number(opt.dataset.floor) === index;
+    opt.classList.toggle('active', selected);
+    if (selected) document.getElementById('floorSelectorLabel').textContent = opt.firstChild.textContent.split(' · ')[0];
+  }
+}
+
+floorOptions.forEach((opt) => {
   opt.addEventListener('click', () => {
-    document.querySelectorAll('.floor-option').forEach((o) => o.classList.remove('active'));
-    opt.classList.add('active');
-    document.getElementById('floorSelectorLabel').textContent = opt.firstChild.textContent;
+    selectLevel(Number(opt.dataset.floor));
+    glide = null;
+    walkStarted = false;
+    if (currentMode === 'plan') {
+      measurePoints = [];
+      measureDots.forEach(dot => scene.remove(dot));
+      measureDots = [];
+      if (measureActive) showToast('Click two points to measure', true);
+      frameOrthoCamera();
+    } else {
+      setMode('walk');
+    }
+    showFloorSpots();
     floorSelector.classList.remove('open');
   });
 });
@@ -744,11 +1128,27 @@ document.querySelectorAll('.floor-option').forEach((opt) => {
    "More" options popover (auto-rotate / reset view)
 ============================================================ */
 const moreMenu = document.getElementById('moreMenu');
+const compactTools = window.matchMedia('(max-width:640px), (max-height:500px)');
+const secondaryTools = ['btnShare','btnVR','btnFullscreen'].map(id => document.getElementById(id));
+const toolsAnchor = secondaryTools[2].nextElementSibling;
+function layoutTools() {
+  moreMenu.classList.remove('open');
+  if (compactTools.matches) moreMenu.prepend(...secondaryTools);
+  else toolsAnchor.before(...secondaryTools);
+}
+compactTools.addEventListener('change', layoutTools);
+layoutTools();
 document.getElementById('btnMore').addEventListener('click', (e) => {
   e.stopPropagation();
+  floorSelector.classList.remove('open');
   moreMenu.classList.toggle('open');
 });
 document.addEventListener('click', () => {
+  moreMenu.classList.remove('open');
+  floorSelector.classList.remove('open');
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
   moreMenu.classList.remove('open');
   floorSelector.classList.remove('open');
 });
@@ -809,7 +1209,7 @@ function buildTourPath() {
 }
 
 function startTour() {
-  if (!modelRoot || navSpots.length === 0) return;
+  if (!modelRoot || navSpots.length === 0 || glide?.stairs || glide?.entrancePath) return;
   if (currentMode !== 'walk') setMode('walk');
   tour = { path: buildTourPath(), index: 0, stage: 'moving', t0: performance.now() };
   teleportTo(tour.path[0]);
@@ -869,11 +1269,8 @@ window.addEventListener('resize', () => {
   renderer.setSize(w, h);
   perspCamera.aspect = w / h;
   perspCamera.updateProjectionMatrix();
-  const aspect = w / h;
-  const halfH = (orthoCamera.top - orthoCamera.bottom) / 2 || 10;
-  orthoCamera.left = -halfH * aspect;
-  orthoCamera.right = halfH * aspect;
-  orthoCamera.updateProjectionMatrix();
+  if ((modelRoot || preview) && currentMode === 'orbit') frameOrbitCamera(true);
+  if (modelRoot && currentMode === 'plan') frameOrthoCamera();
   drawCorners();
 });
 
@@ -894,6 +1291,7 @@ function updateNavHover(dt) {
 }
 
 function animate() {
+  if (!modelRoot && !preview) return;
   const dt = Math.min(clock.getDelta(), 0.05);
 
   if (currentMode === 'orbit') orbitControls.update();
@@ -905,8 +1303,9 @@ function animate() {
   }
 
   updateCompass();
-  updateFurnitureFade();
+
   updateMeasureLabels();
+  if (modelRoot) updateFixtures();
   renderer.render(scene, activeCamera);
 }
 renderer.setAnimationLoop(animate);
