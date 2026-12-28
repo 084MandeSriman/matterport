@@ -1,5 +1,7 @@
+import { createLandscape } from './landscape.js?v=sky-2';
+import { buildTourRoute, sampleTour } from './guidedTour.js';
 import * as THREE from 'three';
-import { buildPlanWalls } from './planWalls.js';
+import { buildPlanWalls } from './planWalls.js?v=terrace-1';
 import { OrbitControls } from './controls/OrbitControls.js';
 import { GLTFLoader } from './GLTFLoader.js';
 import { MeshoptDecoder } from './meshopt_decoder.module.js';
@@ -50,6 +52,7 @@ sun.shadow.camera.top = 20;
 sun.shadow.camera.bottom = -20;
 sun.shadow.bias = -0.0005;
 scene.add(sun);
+const updateLandscape = createLandscape(scene, sun, hemi, renderer);
 
 /* ============================================================
    Cameras
@@ -111,11 +114,19 @@ const bedroom = landings[0];
 const walkLevels = [...floors, ...landings, parking];
 let floor = floors[0];
 let entry = floor;
+// Static GLB bounds let us reject off-ray meshes before testing triangles.
+const walkBounds = new WeakMap();
+function walkHits(ray, targets) {
+  return ray.intersectObjects(targets.filter(mesh => {
+    const box = walkBounds.get(mesh);
+    return !box || ray.ray.intersectsBox(box);
+  }), false);
+}
 const walkRay = new THREE.Raycaster();
 function floorBelow(x, z) {
   walkRay.set(new THREE.Vector3(x, floor.heights[0] + 1.65, z), new THREE.Vector3(0, -1, 0));
   walkRay.far = 2.2;
-  const hit = walkRay.intersectObjects(floor.targets, false)[0];
+  const hit = walkHits(walkRay, floor.targets)[0];
   return hit && isFloorHit(hit) ? hit.point : null;
 }
 
@@ -217,6 +228,7 @@ gltfLoader.load(
     scene.add(modelRoot);
 
     const bounds = raycastTargets.map(mesh => new THREE.Box3().setFromObject(mesh));
+    raycastTargets.forEach((mesh, i) => walkBounds.set(mesh, bounds[i]));
     modelBounds.makeEmpty();
     for (const box of bounds) modelBounds.union(box);
     modelBounds.getCenter(modelCenter);
@@ -291,12 +303,14 @@ function frameOrthoCamera() {
 
   const cameraY = modelBounds.max.y + 2;
   const bottom = plan === floors[0] || plan === parking ? 0.04 : Math.min(...plan.heights) - 0.09;
-  const cut = plan === floors[0] ? bedroom.heights[0] + 1.12 :
+  // The terrace parapets are only 0.91 m high. Cut below their coping.
+  const cut = plan === floors[2] ? plan.heights[0] + 0.65 :
+    plan === floors[0] ? bedroom.heights[0] + 1.12 :
     plan === parking ? 1.12 : Math.max(...plan.heights) + 1.12;
   if (currentMode === 'plan') {
     planWalls.clear();
     if (!plan.wallCaps) {
-      plan.wallCaps = buildPlanWalls(raycastTargets, cut);
+      plan.wallCaps = buildPlanWalls(raycastTargets, cut, plan === floors[2]);
       addPlanStairs(plan.wallCaps, plan);
     }
     planWalls.add(plan.wallCaps);
@@ -387,6 +401,9 @@ let currentMode = 'orbit';
 const clock = new THREE.Clock();
 
 function setMode(mode) {
+  walkZoom.hidden = mode !== 'walk';
+  if (mode !== 'walk' || currentMode !== 'walk') resetWalkZoom();
+  else setPan(false);
   if (mode !== 'walk') { glide = null; walkStarted = false; }
   currentMode = mode;
   planWalls.visible = mode === 'plan';
@@ -399,12 +416,7 @@ function setMode(mode) {
   planControls.enabled = mode === 'plan';
   navGroup.visible = mode === 'walk';
   walkHintEl?.classList.toggle('show', mode === 'walk');
-  if (mode === 'walk' && measureActive) {
-    measureActive = false;
-    btnMeasure.classList.remove('active');
-    btnMeasure.setAttribute('aria-pressed', 'false');
-    measureToast.classList.remove('show');
-  }
+  if (measureActive) btnMeasure.click();
   renderer.domElement.style.cursor = measureActive ? 'crosshair' : (mode === 'walk' ? 'grab' : 'default');
   cursorHotspot.visible = false;
   if (mode !== 'walk') {
@@ -418,6 +430,7 @@ function setMode(mode) {
     activeCamera = orthoCamera;
     if (modelRoot) frameOrthoCamera();
   } else if (mode === 'walk') {
+    setPan(true);
     activeCamera = perspCamera;
     if (modelRoot && !walkStarted) { positionWalkStart(); walkStarted = true; }
   }
@@ -498,13 +511,109 @@ let walkPointer = null;
 let dragOrigin;
 const LOOK_SENS = 0.0035;
 
+// Change magnification without moving the viewer or altering floor height.
+const walkZoom = document.getElementById('walkZoom');
+const walkPan = document.getElementById('walkPan');
+const walkInstructions = document.getElementById('walkInstructions');
+const lookInstructions = walkInstructions.textContent;
+const panOffset = new THREE.Vector2();
+let panEnabled = false;
+function setPan(enabled) {
+  panEnabled = enabled;
+  walkPan.setAttribute('aria-pressed', String(enabled));
+  walkInstructions.textContent = enabled
+    ? (navigator.maxTouchPoints > 0 ? 'Drag to pan · two fingers to look around · pinch to zoom'
+      : 'Drag to pan · right-drag to look around · scroll to zoom')
+    : lookInstructions;
+  cursorHotspot.visible = false;
+  renderer.domElement.style.cursor = enabled ? 'move' : 'grab';
+  if (!enabled) {
+    panOffset.set(0, 0);
+    perspCamera.clearViewOffset();
+  }
+}
+function panView(dx, dy) {
+  const w = window.innerWidth, h = window.innerHeight;
+  panOffset.x = THREE.MathUtils.clamp(panOffset.x - dx / w, -1.5, 1.5);
+  panOffset.y = THREE.MathUtils.clamp(panOffset.y - dy / h, -1.5, 1.5);
+  perspCamera.setViewOffset(w, h, panOffset.x * w, panOffset.y * h, w, h);
+}
+walkPan.addEventListener('click', () => setPan(!panEnabled));
+const zoomReset = document.getElementById('zoomReset');
+const zoomIn = document.getElementById('zoomIn');
+const zoomOut = document.getElementById('zoomOut');
+const touches = new Map();
+let zoomTarget = 1;
+function setWalkZoom(value) {
+  zoomTarget = THREE.MathUtils.clamp(value, 0.7, 4);
+  zoomIn.disabled = zoomTarget >= 4;
+  zoomOut.disabled = zoomTarget <= 0.7;
+  zoomReset.textContent = Number(zoomTarget.toFixed(1)) + '×';
+}
+function resetWalkZoom() {
+  setPan(false);
+  touches.clear();
+  walkPointer = null;
+  isDragging = false;
+  setWalkZoom(1);
+  perspCamera.zoom = 1;
+  perspCamera.updateProjectionMatrix();
+}
+function updateWalkZoom(dt) {
+  if (perspCamera.zoom === zoomTarget) return;
+  const next = THREE.MathUtils.damp(perspCamera.zoom, zoomTarget, 16, dt);
+  perspCamera.zoom = Math.abs(next - zoomTarget) < 0.001 ? zoomTarget : next;
+  perspCamera.updateProjectionMatrix();
+}
+zoomIn.addEventListener('click', () => setWalkZoom(zoomTarget * 1.25));
+zoomOut.addEventListener('click', () => setWalkZoom(zoomTarget / 1.25));
+zoomReset.addEventListener('click', () => { resetWalkZoom(); setPan(true); });
+renderer.domElement.addEventListener('wheel', e => {
+  if (currentMode !== 'walk') return;
+  e.preventDefault();
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? window.innerHeight : 1;
+  const delta = e.deltaY * unit * (e.ctrlKey ? 0.012 : 0.002);
+  setWalkZoom(zoomTarget * Math.exp(-THREE.MathUtils.clamp(delta, -0.5, 0.5)));
+}, { passive: false });
+
+function pinchDistance() {
+  const [a,b] = touches.values();
+  return Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+}
+
 function applyLookRotation() {
   perspCamera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
 }
 
+let alternateDrag = false;
+function dragWalkView(dx, dy, alternate) {
+  if (alternate !== panEnabled) {
+    panView(dx, dy);
+    return;
+  }
+  const sensitivity = LOOK_SENS / perspCamera.zoom;
+  yaw += dx * sensitivity;
+  pitch = THREE.MathUtils.clamp(pitch + dy * sensitivity, -1.3, 1.3);
+  applyLookRotation();
+}
+
+renderer.domElement.addEventListener('contextmenu', e => {
+  if (currentMode === 'walk') e.preventDefault();
+});
+
 renderer.domElement.addEventListener('pointerdown', (e) => {
-  if (currentMode !== 'walk' || measureActive || glide?.stairs || glide?.entrancePath) return;
-  if (!e.isPrimary || e.button !== 0) return;
+  if (currentMode === 'walk' && e.pointerType === 'touch') {
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touches.size > 1) {
+      // Neither finger ending a pinch should trigger a walk or stair click.
+      walkPointer = null;
+      isDragging = false;
+      return;
+    }
+  }
+  if (currentMode !== 'walk' || glide?.stairs || glide?.entrancePath) return;
+  if (!e.isPrimary || (e.button !== 0 && e.button !== 2)) return;
+  alternateDrag = e.button === 2 || e.shiftKey;
   walkPointer = e.pointerId;
   dragOrigin = { x: e.clientX, y: e.clientY };
   isDragging = true;
@@ -521,20 +630,32 @@ const HOTSPOT_CURSOR_SVG =
 const HOTSPOT_CURSOR = `url("data:image/svg+xml;base64,${btoa(HOTSPOT_CURSOR_SVG)}") 14 14, pointer`;
 
 window.addEventListener('pointermove', (e) => {
+  if (touches.has(e.pointerId)) {
+    const prev = touches.get(e.pointerId);
+    const distance = touches.size === 2 ? pinchDistance() : 0;
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (distance) {
+      setWalkZoom(zoomTarget * pinchDistance() / distance);
+      // Each finger contributes half of the two-finger midpoint movement.
+      if (!glide?.stairs && !glide?.entrancePath) {
+        dragWalkView((e.clientX - prev.x) / 2, (e.clientY - prev.y) / 2, true);
+      }
+      return;
+    }
+  }
   if (currentMode !== 'walk' || !e.isPrimary) return;
 
   if (isDragging) {
     const dx = e.clientX - dragStart.x;
     const dy = e.clientY - dragStart.y;
     if (Math.hypot(e.clientX - dragOrigin.x, e.clientY - dragOrigin.y) > 6) dragMoved = true;
-    yaw += dx * LOOK_SENS;
-    pitch = THREE.MathUtils.clamp(pitch + dy * LOOK_SENS, -1.3, 1.3);
-    applyLookRotation();
+    if (!dragMoved) return;
+    dragWalkView(dx, dy, alternateDrag);
     dragStart = { x: e.clientX, y: e.clientY };
     return;
   }
 
-  if (e.pointerType === 'touch' || e.target !== renderer.domElement) return;
+  if (measureActive || panEnabled || e.pointerType === 'touch' || e.target !== renderer.domElement) return;
   // Not dragging: check whether the cursor is over a nav spot (precise dot),
   // and separately raycast all geometry so the free hotspot ring can follow
   // the mouse across floor, walls, or furniture.
@@ -556,21 +677,24 @@ window.addEventListener('pointermove', (e) => {
   if (hoveredSpot) {
     cursorHotspot.visible = false;
   } else if (raycastTargets.length) {
-    const surfaceHits = raycaster.intersectObjects(visibleTargets, false);
+    const surfaceHits = walkHits(raycaster, visibleTargets);
     if (surfaceHits.length) placeCursorHotspot(surfaceHits[0]);
     else cursorHotspot.visible = false;
   }
 });
 
 window.addEventListener('pointercancel', (e) => {
+  touches.delete(e.pointerId);
   if (walkPointer === e.pointerId) { walkPointer = null; isDragging = false; }
 });
 window.addEventListener('pointerup', (e) => {
+  touches.delete(e.pointerId);
   if (walkPointer !== e.pointerId) return;
   walkPointer = null;
   if (currentMode !== 'walk') { isDragging = false; return; }
-  if (isDragging && !dragMoved) handleWalkClick(e);
+  if (!measureActive && isDragging && !dragMoved && !alternateDrag) handleWalkClick(e);
   isDragging = false;
+  if (measureActive || panEnabled) return;
   renderer.domElement.style.cursor = hoveredSpot ? HOTSPOT_CURSOR : 'grab';
 });
 
@@ -582,20 +706,20 @@ function handleWalkClick(e) {
   mouseNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(mouseNDC, perspCamera);
 
-  // Nav spots take priority — precise teleport to a marked dot
+  // Use the same movement profile for visible markers and floor clicks.
   const spotHits = raycaster.intersectObjects(navGroup.children, true);
-  const hits = raycaster.intersectObjects(visibleTargets, false);
+  const hits = walkHits(raycaster, visibleTargets);
   const hit = hits[0];
   if (hit && followStairHit(hit)) return;
   if (spotHits.length && (!hit || spotHits[0].distance <= hit.distance + 0.05)) {
-    teleportTo(spotHits[0].object.parent.userData.basePos);
+    walkTo(spotHits[0].object.parent.userData.basePos);
     return;
   }
 
   if (!hit) return;
 
   if (isFloorHit(hit)) {
-    teleportTo(hit.point);
+    walkTo(hit.point);
     return;
   }
 
@@ -610,7 +734,7 @@ function handleWalkClick(e) {
   const travel = Math.max(Math.min(dist - 0.6, dist * 0.85), Math.min(dist * 0.3, dist));
   const targetXZ = camXZ.addScaledVector(toHit, travel);
   const destination = floorBelow(targetXZ.x, targetXZ.y);
-  if (destination) teleportTo(destination);
+  if (destination) walkTo(destination);
 }
 
 let glide = null; // { start, end, t0, duration }
@@ -752,19 +876,19 @@ function rideStairs(path, target, rear) {
   navGroup.visible = false;
   const points = path.map(([x,y,z]) => new THREE.Vector3(x,y + 1.65,z));
   const start = perspCamera.position.clone();
-  // Approach nearby steps continuously. From distant rooms begin at the
-  // landing instead of moving the camera through intervening walls.
+  // Always start at the current camera position, even for distant steps.
   const distance = start.distanceTo(points[0]);
-  if (distance > 0.1 && distance < 2.8) points.unshift(start);
+  if (distance > 0.1) points.unshift(start);
+  else points[0] = start;
   const stairs = new THREE.CatmullRomCurve3(points);
-  glide = { stairs, target, rear, yaw, heading: yaw, pitch, t0: performance.now(),
-    duration: stairs.getLength() * 760 };
+  glide = { stairs, target, rear, yaw, heading: yaw, pitch, elapsed: 0,
+    duration: 0.32 + stairs.getLength() * 0.53 };
 }
 
 function updateStairs(t) {
   const { stairs, target, rear } = glide;
   const u = THREE.MathUtils.clamp(t, 0, 1);
-  const progress = 2 * u - u * u;
+  const progress = walkProgress(u, 0.16);
   const pos = stairs.getPointAt(progress);
   const look = stairs.getPointAt(Math.min(1, progress + 0.065))
     .sub(stairs.getPointAt(Math.max(0, progress - 0.025)));
@@ -789,24 +913,33 @@ function updateStairs(t) {
   }
   if (u < 1) return;
   glide = null;
-  if (platform === bedroom) {
-    selectLevel(0);
-    floor = entry = bedroom;
-  } else if (index >= 0) {
-    floor = entry = platform;
-    for (const opt of floorOptions) opt.classList.remove('active');
-    document.getElementById('floorSelectorLabel').textContent = 'Landing ' + (index + 1);
-  } else {
-    selectLevel(target, rear);
-  }
+  if (index >= 0) selectLanding(index);
+  else selectLevel(target, rear);
   showFloorSpots();
 }
 
-function easeInOutCubic(t) {
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+function selectLanding(index) {
+  const platform = landings[index];
+  if (platform === bedroom) {
+    selectLevel(0);
+    floor = entry = bedroom;
+  } else {
+    floor = entry = platform;
+    for (const opt of floorOptions) opt.classList.remove('active');
+    document.getElementById('floorSelectorLabel').textContent = 'Landing ' + (index + 1);
+  }
 }
 
-function teleportTo(point) {
+// Integrate a smooth acceleration ramp, cruise, and matching deceleration.
+// Short ramps avoid a long pause at either end of a walk.
+function walkProgress(t, ramp) {
+  if (t > 0.5) return 1 - walkProgress(1 - t, ramp);
+  if (t >= ramp) return (t - ramp / 2) / (1 - ramp);
+  const u = t / ramp;
+  return ramp * u * u * u * (1 - u / 2) / (1 - ramp);
+}
+
+function walkTo(point) {
   const start = perspCamera.position.clone();
   const end = new THREE.Vector3(point.x, point.y + 1.65, point.z);
   // A click across the split level ends at the connecting landing.
@@ -814,22 +947,38 @@ function teleportTo(point) {
     takeStairs(Math.sign(end.y - start.y));
     return;
   }
-  const dist = start.distanceTo(end);
-  const duration = THREE.MathUtils.clamp(dist * 260, 380, 1500);
-  glide = { start, end, t0: performance.now(), duration };
+  const distance = start.distanceTo(end);
+  if (distance < 0.025) { glide = null; return; }
+  const duration = Math.max(0.32, 0.22 + distance / 2.65);
+  const ramp = Math.min(0.34, 0.22 / duration);
+  const incoming = glide?.velocity?.clone() ?? new THREE.Vector3();
+  incoming.clampLength(0, Math.min(2.65, distance * 6));
+  glide = { start, end, duration, ramp, incoming, elapsed: 0,
+    velocity: incoming.clone(), previous: start.clone() };
 }
 
-function updateGlide() {
+function updateGlide(dt) {
   if (!glide) return;
-  const t = (performance.now() - glide.t0) / glide.duration;
-  if (glide.entrancePath) return updateEntrance(t);
-  if (glide.stairs) return updateStairs(t);
-  if (t >= 1) {
-    perspCamera.position.copy(glide.end);
-    glide = null;
-    return;
+  if (glide.entrancePath) return updateEntrance((performance.now() - glide.t0) / glide.duration);
+  if (dt <= 0) return;
+  if (glide.stairs) {
+    glide.elapsed += dt;
+    return updateStairs(glide.elapsed / glide.duration);
   }
-  perspCamera.position.lerpVectors(glide.start, glide.end, easeInOutCubic(t));
+  const move = glide;
+  move.elapsed += dt;
+  const t = Math.min(1, move.elapsed / move.duration);
+  const pos = perspCamera.position;
+  const progress = walkProgress(t, move.ramp);
+  pos.lerpVectors(move.start, move.end, progress);
+  // Carry the previous stride through acceleration, then account for the
+  // distance it covered so we still stop exactly on the selected point.
+  const u = Math.min(1, t / move.ramp);
+  const carry = u - u * u * u * (1 - u / 2);
+  pos.addScaledVector(move.incoming, move.duration * move.ramp * (carry - progress / 2));
+  move.velocity.subVectors(pos, move.previous).divideScalar(dt);
+  move.previous.copy(pos);
+  if (t >= 1) glide = null;
 }
 
 /* ============================================================
@@ -853,103 +1002,139 @@ const btnMeasure = document.getElementById('btnMeasure');
 const measureToast = document.getElementById('measureToast');
 const clearMeasurementsBtn = document.getElementById('clearMeasurements');
 let measureActive = false;
-let measurePoints = [];
-let measureDots = [];
-const measurements = []; // { a, b, line, dotA, dotB, labelEl }
+const measurements = [];
 const raycaster = new THREE.Raycaster();
 const mouseNDC = new THREE.Vector2();
+const measureRay = new THREE.Raycaster();
+const overlay = { color:0x32e2ff, depthTest:false, depthWrite:false, transparent:true, toneMapped:false };
+const rulerMaterial = new THREE.LineBasicMaterial(overlay);
+const markerMaterial = new THREE.PointsMaterial({...overlay, size:8, sizeAttenuation:false});
+let pending = null, press = null;
 
-btnMeasure.addEventListener('click', () => {
-  measureActive = !measureActive;
-  btnMeasure.classList.toggle('active', measureActive);
-  btnMeasure.setAttribute('aria-pressed', String(measureActive));
-  measurePoints = [];
-  measureDots.forEach((d) => scene.remove(d));
-  measureDots = [];
-  renderer.domElement.style.cursor = measureActive ? 'crosshair' : (currentMode === 'walk' ? 'grab' : 'default');
-  if (measureActive) {
-    showToast('Click two points to measure — take as many as you like', true);
-  } else {
-    measureToast.classList.remove('show');
-  }
-});
-
-function showToast(text, persist) {
-  measureToast.textContent = text;
-  measureToast.classList.add('show');
-  if (!persist) {
-    clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => measureToast.classList.remove('show'), 2600);
-  }
+function promptMeasure(message) {
+  measureToast.textContent = message || (pending ? 'Select the second point' :
+    currentMode === 'plan' ? 'Select two points · Plan distance' : 'Select two points · 3D distance');
+  clearMeasurementsBtn.classList.toggle('show', !!pending || measurements.length > 0);
 }
 
-function addMeasurement(a, b) {
-  const geo = new THREE.BufferGeometry().setFromPoints([a, b]);
-  const mat = new THREE.LineDashedMaterial({ color: 0x5fb4c4, dashSize: 0.12, gapSize: 0.08, linewidth: 1 });
-  const line = new THREE.Line(geo, mat);
-  line.computeLineDistances();
-  scene.add(line);
+function cancelPoint() {
+  press = null;
+  if (pending) {
+    scene.remove(pending.marker);
+    pending.marker.geometry.dispose();
+    pending = null;
+  }
+  promptMeasure();
+}
 
+btnMeasure.addEventListener('click', () => {
+  if (!measureActive) {
+    stopTour();
+    if (!glide?.stairs && !glide?.entrancePath) glide = null;
+    if (autoRotate) btnRotate.click();
+  }
+  measureActive = !measureActive;
+  cancelPoint();
+  btnMeasure.classList.toggle('active', measureActive);
+  btnMeasure.setAttribute('aria-pressed', String(measureActive));
+  measureToast.classList.toggle('show', measureActive);
+  cursorHotspot.visible = false;
+  if (currentMode === 'walk') {
+    navGroup.visible = !measureActive && !glide;
+    walkHintEl?.classList.toggle('show', !measureActive);
+  }
+  renderer.domElement.style.cursor = measureActive ? 'crosshair' :
+    currentMode === 'walk' ? (panEnabled ? 'move' : 'grab') : 'default';
+});
+
+function pickDimension(e) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  mouseNDC.set(2*(e.clientX-rect.left)/rect.width-1, 1-2*(e.clientY-rect.top)/rect.height);
+  if (Math.max(Math.abs(mouseNDC.x),Math.abs(mouseNDC.y)) > 1) return;
+  activeCamera.updateMatrixWorld();
+  measureRay.setFromCamera(mouseNDC,activeCamera);
+  const hits = walkHits(measureRay,visibleTargets);
+  if (currentMode === 'plan') {
+    planWalls.updateMatrixWorld(true);
+    measureRay.intersectObject(planWalls,true,hits);
+  }
+  // The camera clips by view depth, not distance along an oblique ray.
+  const view = new THREE.Vector3();
+  const hit = hits.find(h => {
+    if (!h.object.isMesh || !h.object.visible) return false;
+    const depth = -view.copy(h.point).applyMatrix4(activeCamera.matrixWorldInverse).z;
+    return depth >= activeCamera.near && depth <= activeCamera.far;
+  });
+  return hit?.point;
+}
+
+function recordDimension(point) {
+  if (!point) return promptMeasure('Select a visible model surface');
+  if (!pending) {
+    const marker = new THREE.Points(new THREE.BufferGeometry().setFromPoints([point]),markerMaterial);
+    marker.renderOrder = 1001;
+    scene.add(marker);
+    pending = {point,marker};
+    return promptMeasure();
+  }
+  const a = pending.point, b = point;
+  const distance = currentMode === 'plan' ? Math.hypot(b.x-a.x,b.z-a.z) : a.distanceTo(b);
+  if (distance < .001) return promptMeasure('Select a different second point');
+  const geometry = new THREE.BufferGeometry().setFromPoints([a,b]);
+  const line = new THREE.Line(geometry,rulerMaterial);
+  line.renderOrder = 1000;
+  const ends = new THREE.Points(geometry,markerMaterial);
+  ends.renderOrder = 1001;
+  line.add(ends);
+  scene.add(line);
   const labelEl = document.createElement('div');
   labelEl.className = 'measure-label';
-  const dist = a.distanceTo(b);
-  labelEl.textContent = `${dist.toFixed(2)} m`;
+  labelEl.textContent = distance.toFixed(3)+' m · '+(distance/0.3048).toFixed(2)+' ft';
   document.body.appendChild(labelEl);
-
-  measurements.push({ a: a.clone(), b: b.clone(), line, labelEl });
-  clearMeasurementsBtn.classList.add('show');
+  measurements.push({a,b,line,labelEl,mode:currentMode,level:floor});
+  cancelPoint();
 }
 
 function updateMeasureLabels() {
-  if (measurements.length === 0) return;
+  if (!measurements.length) return;
+  activeCamera.updateMatrixWorld();
+  const rect = renderer.domElement.getBoundingClientRect();
   const mid = new THREE.Vector3();
   for (const m of measurements) {
-    mid.addVectors(m.a, m.b).multiplyScalar(0.5);
-    const projected = mid.clone().project(activeCamera);
-    const visible = projected.z >= -1 && projected.z <= 1;
-    if (!visible) { m.labelEl.style.display = 'none'; continue; }
-    m.labelEl.style.display = 'block';
-    m.labelEl.style.left = ((projected.x * 0.5 + 0.5) * window.innerWidth) + 'px';
-    m.labelEl.style.top = ((-projected.y * 0.5 + 0.5) * window.innerHeight) + 'px';
+    mid.addVectors(m.a,m.b).multiplyScalar(.5).project(activeCamera);
+    m.line.visible = m.mode === currentMode && (currentMode === 'orbit' || m.level === floor) && !tour;
+    const visible = m.line.visible && Math.max(Math.abs(mid.x),Math.abs(mid.y),Math.abs(mid.z)) <= 1;
+    m.labelEl.style.display = visible ? 'block' : 'none';
+    if (!visible) continue;
+    m.labelEl.style.left = rect.left+(mid.x+1)*rect.width/2+'px';
+    m.labelEl.style.top = rect.top+(1-mid.y)*rect.height/2+'px';
   }
 }
 
 clearMeasurementsBtn.addEventListener('click', () => {
-  measurements.forEach((m) => { scene.remove(m.line); m.labelEl.remove(); });
+  for (const m of measurements) {
+    scene.remove(m.line);
+    m.line.geometry.dispose();
+    m.labelEl.remove();
+  }
   measurements.length = 0;
-  clearMeasurementsBtn.classList.remove('show');
+  cancelPoint();
 });
 
-renderer.domElement.addEventListener('pointerdown', (e) => {
-  if (!measureActive || currentMode === 'walk' || raycastTargets.length === 0) return;
-  const rect = renderer.domElement.getBoundingClientRect();
-  mouseNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-  mouseNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(mouseNDC, activeCamera);
-  const hits = raycaster.intersectObjects(visibleTargets, false);
-  if (hits.length === 0) return;
-
-  const selectedHit = hits.find(hit => currentMode !== 'plan' ||
-    (hit.distance >= orthoCamera.near && hit.distance <= orthoCamera.far));
-  if (!selectedHit) return;
-  const point = selectedHit.point.clone();
-  const dotGeo = new THREE.SphereGeometry(Math.max(modelSize.length() * 0.003, 0.02), 12, 12);
-  const dotMat = new THREE.MeshBasicMaterial({ color: 0x5fb4c4 });
-  const dot = new THREE.Mesh(dotGeo, dotMat);
-  dot.position.copy(point);
-  scene.add(dot);
-  measureDots.push(dot);
-  measurePoints.push(point);
-
-  if (measurePoints.length === 2) {
-    addMeasurement(measurePoints[0], measurePoints[1]);
-    measureDots.forEach((d) => scene.remove(d));
-    measureDots = [];
-    measurePoints = [];
-    showToast('Click two points to measure — take as many as you like', true);
-  } else {
-    showToast('Click a second point…', true);
-  }
+// Commit only taps. Drags, right buttons and two-finger gestures navigate.
+renderer.domElement.addEventListener('pointerdown', e => {
+  press = measureActive && e.isPrimary && e.button === 0 && !e.shiftKey && !glide && modelRoot ?
+    {id:e.pointerId,x:e.clientX,y:e.clientY} : null;
+},true);
+window.addEventListener('pointermove', e => {
+  if (press?.id === e.pointerId && Math.hypot(e.clientX-press.x,e.clientY-press.y)>6) press=null;
+});
+window.addEventListener('pointercancel', () => { press=null; });
+window.addEventListener('pointerup', e => {
+  if (press?.id !== e.pointerId) return;
+  const tap = Math.hypot(e.clientX-press.x,e.clientY-press.y)<=6;
+  press=null;
+  if (tap && measureActive) recordDimension(pickDimension(e));
 });
 
 /* ============================================================
@@ -966,6 +1151,7 @@ btnRotate.addEventListener('click', () => {
 });
 
 document.getElementById('btnReset').addEventListener('click', () => {
+  if (currentMode === 'walk') { resetWalkZoom(); setPan(true); }
   if (!modelRoot) return;
   if (currentMode === 'orbit') frameOrbitCamera();
   else if (currentMode === 'plan') frameOrthoCamera();
@@ -1111,10 +1297,7 @@ floorOptions.forEach((opt) => {
     glide = null;
     walkStarted = false;
     if (currentMode === 'plan') {
-      measurePoints = [];
-      measureDots.forEach(dot => scene.remove(dot));
-      measureDots = [];
-      if (measureActive) showToast('Click two points to measure', true);
+      cancelPoint();
       frameOrthoCamera();
     } else {
       setMode('walk');
@@ -1183,68 +1366,79 @@ document.getElementById('shareCopyBtn').addEventListener('click', async () => {
 });
 
 /* ============================================================
-   Guided tour ("Play") — automatically glides through every nav
-   spot in a sensible order, pausing to look around at each one,
-   like Matterport's autoplay walkthrough.
+   Guided tour from the entrance to the terrace
 ============================================================ */
 const btnPlay = document.getElementById('btnPlay');
 const playIcon = document.getElementById('playIcon');
 const pauseIcon = document.getElementById('pauseIcon');
-let tour = null; // { path, index, stage: 'moving'|'pausing', t0 }
+let tour = null;
 
-function buildTourPath() {
-  if (navSpots.length === 0) return [];
-  const remaining = navSpots.map((s) => s.position.clone());
-  const path = [remaining.shift()];
-  while (remaining.length) {
-    const last = path[path.length - 1];
-    let bestIdx = 0, bestDist = Infinity;
-    remaining.forEach((p, i) => {
-      const d = last.distanceTo(p);
-      if (d < bestDist) { bestDist = d; bestIdx = i; }
-    });
-    path.push(remaining.splice(bestIdx, 1)[0]);
-  }
-  return path;
+function setTourButton() {
+  const playing = !!tour && !tour.paused;
+  playIcon.style.display = playing ? 'none' : '';
+  pauseIcon.style.display = playing ? '' : 'none';
+  btnPlay.classList.toggle('active', playing);
+  btnPlay.setAttribute('aria-pressed', String(playing));
+  btnPlay.title = (playing ? 'Pause' : tour ? 'Resume' : 'Play') + ' guided tour';
+  btnPlay.setAttribute('aria-label', btnPlay.title);
 }
 
 function startTour() {
-  if (!modelRoot || navSpots.length === 0 || glide?.stairs || glide?.entrancePath) return;
-  if (currentMode !== 'walk') setMode('walk');
-  tour = { path: buildTourPath(), index: 0, stage: 'moving', t0: performance.now() };
-  teleportTo(tour.path[0]);
-  playIcon.style.display = 'none';
-  pauseIcon.style.display = '';
-  btnPlay.classList.add('active');
+  if (!modelRoot) return;
+  glide = null;
+  selectLevel(3);
+  walkStarted = true;
+  setMode('walk');
+  resetWalkZoom();
+  setPan(true);
+  tour = { frames: buildTourRoute(entranceSteps(), flights), index: 0, elapsed: 0, paused: false };
+  navGroup.visible = false;
+  walkHintEl?.classList.remove('show');
+  setTourButton();
+  updateTour(0);
 }
 
 function stopTour() {
   if (!tour) return;
   tour = null;
-  playIcon.style.display = '';
-  pauseIcon.style.display = 'none';
-  btnPlay.classList.remove('active');
+  setTourButton();
+  showFloorSpots();
+  walkHintEl?.classList.toggle('show', currentMode === 'walk');
 }
 
-btnPlay.addEventListener('click', () => { if (tour) stopTour(); else startTour(); });
+btnPlay.addEventListener('click', () => {
+  if (!tour) return startTour();
+  tour.paused = !tour.paused;
+  setTourButton();
+});
 
-// Manual interaction cancels the guided tour
-renderer.domElement.addEventListener('pointerdown', () => { if (tour) stopTour(); });
+renderer.domElement.addEventListener('pointerdown', stopTour, true);
+renderer.domElement.addEventListener('wheel', stopTour, { passive: true });
+walkZoom.addEventListener('click', stopTour, true);
 
 function updateTour(dt) {
-  if (!tour) return;
-  if (tour.stage === 'moving') {
-    if (!glide) {
-      tour.stage = 'pausing';
-      tour.t0 = performance.now();
+  if (!tour || tour.paused) return;
+  const { frames } = tour;
+  tour.elapsed += dt;
+  while (true) {
+    const current = frames[tour.index], next = frames[tour.index + 1];
+    const moving = tour.elapsed - current.hold;
+    if (!next) {
+      if (moving >= 0) stopTour();
+      return;
     }
-  } else if (tour.stage === 'pausing') {
-    yaw += dt * 0.12;
-    applyLookRotation();
-    if (performance.now() - tour.t0 > 2200) {
-      tour.index = (tour.index + 1) % tour.path.length;
-      teleportTo(tour.path[tour.index]);
-      tour.stage = 'moving';
+    const t = THREE.MathUtils.clamp(moving / next.duration, 0, 1);
+    sampleTour(frames, tour.index, t, perspCamera);
+    yaw = perspCamera.rotation.y;
+    pitch = perspCamera.rotation.x;
+    if (t < 1) return;
+    tour.elapsed = moving - next.duration;
+    tour.index++;
+    if (next.level !== current.level) {
+      const platform = stops[next.level];
+      const landing = landings.indexOf(platform);
+      if (landing >= 0) selectLanding(landing);
+      else selectLevel(floors.indexOf(platform), next.level === 3); // Rear end of gallery
     }
   }
 }
@@ -1268,6 +1462,7 @@ window.addEventListener('resize', () => {
   const w = window.innerWidth, h = window.innerHeight;
   renderer.setSize(w, h);
   perspCamera.aspect = w / h;
+  if (panEnabled) panView(0, 0);
   perspCamera.updateProjectionMatrix();
   if ((modelRoot || preview) && currentMode === 'orbit') frameOrbitCamera(true);
   if (modelRoot && currentMode === 'plan') frameOrthoCamera();
@@ -1297,15 +1492,18 @@ function animate() {
   if (currentMode === 'orbit') orbitControls.update();
   else if (currentMode === 'plan') planControls.update();
   else if (currentMode === 'walk') {
-    updateGlide();
+    updateWalkZoom(dt);
+    updateGlide(dt);
     updateNavHover(dt);
     updateTour(dt);
   }
 
   updateCompass();
 
+  if (measureActive) navGroup.visible = false;
   updateMeasureLabels();
   if (modelRoot) updateFixtures();
+  updateLandscape(activeCamera, currentMode === 'plan', dt);
   renderer.render(scene, activeCamera);
 }
 renderer.setAnimationLoop(animate);

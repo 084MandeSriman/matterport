@@ -6,7 +6,7 @@
 <title>Appartement — Interactive Walkthrough</title>
 <link rel="preload" href="assets/exterior.bin" as="fetch" crossorigin fetchpriority="high" />
 <link rel="preload" href="assets/appartement.glb" as="fetch" crossorigin />
-<link rel="stylesheet" href="assets/css/style.css?v=responsive-1" />
+<link rel="stylesheet" href="assets/css/style.css?v=sky-2" />
 </head>
 <body>
 
@@ -103,6 +103,12 @@
         <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/></svg>
       </button>
       <div class="more-menu" id="moreMenu">
+        <div id="skySettings">
+          <label>Time <select id="skyTime">
+            <option value="auto">Local time</option><option value=".4" selected>Day</option>
+            <option value=".99">Sunset</option><option value="1.35">Night</option>
+          </select></label>
+        </div>
         <button class="more-item" id="btnRotate" aria-pressed="false">
           <svg viewBox="0 0 24 24" width="15" height="15"><path d="M20 12 A8 8 0 1 1 16.9 5.6" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/><path d="M20 4 L20 12 L12 12" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
           Auto-rotate
@@ -172,9 +178,19 @@
   <div id="measureToast"></div>
   <button id="clearMeasurements">Clear measurements</button>
 
+  <div id="walkZoom" role="group" aria-label="Walk view controls" hidden>
+    <button id="walkPan" title="Pan view" aria-label="Pan view" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/>
+      </svg>
+    </button>
+    <button id="zoomIn" title="Zoom in" aria-label="Zoom in">+</button>
+    <button id="zoomReset" title="Reset zoom" aria-label="Reset zoom">1×</button>
+    <button id="zoomOut" title="Zoom out" aria-label="Zoom out">−</button>
+  </div>
   <div id="walkHint">
     <svg viewBox="0 0 24 24" width="14" height="14"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/></svg>
-    Click steps to reach the next landing · drag to look around
+    <span id="walkInstructions">Click steps to reach the next landing · drag to look around</span>
   </div>
 
   <script type="importmap">
@@ -184,6 +200,6 @@
     }
   }
   </script>
-  <script type="module" src="assets/js/app.js?v=responsive-1"></script>
+  <script type="module" src="assets/js/app.js?v=measure-1"></script>
 </body>
 </html>

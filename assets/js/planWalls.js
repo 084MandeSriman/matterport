@@ -51,9 +51,26 @@ export function wallSections(meshes, height) {
   return sections;
 }
 
-export function buildPlanWalls(meshes, cut) {
+export function buildPlanWalls(meshes, cut, terrace = false) {
   const group = new THREE.Group();
   const sections = wallSections(meshes, cut);
+  if (terrace) {
+    // These returns span separate GLB primitives, so the two faces cannot
+    // be paired within a single mesh. Leave the stair exit open on the right.
+    sections.push(
+      [0.06, -16.07, 7.07, -15.92],
+      [2.00, -11.42, 2.22, -10.05],
+      [2.22, -11.42, 2.45, -10.05],
+      [2.22, -9.08, 2.45, -5.48],
+      [0.06, -11.65, 0.29, -5.48],
+      [0.06, -11.65, 2.45, -11.42],
+      [0.06, -5.63, 2.45, -5.48],
+      [0.06, -1.13, 0.29, -0.52],
+      [0.29, -0.68, 5.14, -0.52],
+      [5.01, -1.21, 5.14, -0.68],
+      [5.01, -1.21, 7.07, -0.98]
+    );
+  }
   // Batch the shadow and the white caps into two draws for the whole level.
   function layer(pad, color, opacity, order) {
     const vertices = [];
