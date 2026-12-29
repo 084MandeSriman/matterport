@@ -282,14 +282,37 @@ function viewMargin() {
   return Math.min(window.innerHeight * .26, window.innerHeight <= 500 ? 72 : 94);
 }
 
-// Cut horizontally through the walls, above the furniture. Keep both
-// first-floor slab heights, but exclude the storey below the open gallery.
-function frameOrthoCamera() {
-  const aspect = window.innerWidth / window.innerHeight;
+function currentPlan() {
   // Both wings belong to the same plan. The lower split bedroom is
   // above the parking bay but belongs to the main living level.
   const plan = floor === bedroom || floor === landings[1] ? floors[0] :
     landings.includes(floor) ? floors[1] : floor;
+  return plan;
+}
+
+function planSlice(plan, attach) {
+  const cameraY = modelBounds.max.y + 2;
+  const bottom = plan === floors[0] || plan === parking ? 0.04 : Math.min(...plan.heights) - 0.09;
+  // The terrace parapets are only 0.91 m high. Cut below their coping.
+  const cut = plan === floors[2] ? plan.heights[0] + 0.65 :
+    plan === floors[0] ? bedroom.heights[0] + 1.12 :
+    plan === parking ? 1.12 : Math.max(...plan.heights) + 1.12;
+  if (attach) {
+    planWalls.clear();
+    if (!plan.wallCaps) {
+      plan.wallCaps = buildPlanWalls(raycastTargets, cut, plan === floors[2]);
+      addPlanStairs(plan.wallCaps, plan);
+    }
+    planWalls.add(plan.wallCaps);
+  }
+  return {cameraY, bottom, cut};
+}
+
+// Cut horizontally through the walls, above the furniture. Keep both
+// first-floor slab heights, but exclude the storey below the open gallery.
+function frameOrthoCamera() {
+  const aspect = window.innerWidth / window.innerHeight;
+  const plan = currentPlan();
   const depth = modelSize.z;
   const centerZ = modelCenter.z;
   const halfH = Math.max(depth, modelSize.x / aspect) * 0.5;
@@ -301,20 +324,7 @@ function frameOrthoCamera() {
   orthoCamera.bottom = -height;
   orthoCamera.zoom = 1;
 
-  const cameraY = modelBounds.max.y + 2;
-  const bottom = plan === floors[0] || plan === parking ? 0.04 : Math.min(...plan.heights) - 0.09;
-  // The terrace parapets are only 0.91 m high. Cut below their coping.
-  const cut = plan === floors[2] ? plan.heights[0] + 0.65 :
-    plan === floors[0] ? bedroom.heights[0] + 1.12 :
-    plan === parking ? 1.12 : Math.max(...plan.heights) + 1.12;
-  if (currentMode === 'plan') {
-    planWalls.clear();
-    if (!plan.wallCaps) {
-      plan.wallCaps = buildPlanWalls(raycastTargets, cut, plan === floors[2]);
-      addPlanStairs(plan.wallCaps, plan);
-    }
-    planWalls.add(plan.wallCaps);
-  }
+  const {cameraY, bottom, cut} = planSlice(plan, currentMode === 'plan');
   orthoCamera.near = cameraY - cut;
   orthoCamera.far = cameraY - bottom;
   orthoCamera.position.set(modelCenter.x, cameraY, centerZ);
@@ -430,7 +440,6 @@ function setMode(mode) {
     activeCamera = orthoCamera;
     if (modelRoot) frameOrthoCamera();
   } else if (mode === 'walk') {
-    setPan(true);
     activeCamera = perspCamera;
     if (modelRoot && !walkStarted) { positionWalkStart(); walkStarted = true; }
   }
@@ -567,7 +576,7 @@ function updateWalkZoom(dt) {
 }
 zoomIn.addEventListener('click', () => setWalkZoom(zoomTarget * 1.25));
 zoomOut.addEventListener('click', () => setWalkZoom(zoomTarget / 1.25));
-zoomReset.addEventListener('click', () => { resetWalkZoom(); setPan(true); });
+zoomReset.addEventListener('click', resetWalkZoom);
 renderer.domElement.addEventListener('wheel', e => {
   if (currentMode !== 'walk') return;
   e.preventDefault();
@@ -986,11 +995,20 @@ function updateGlide(dt) {
 ============================================================ */
 const compassNeedle = document.getElementById('compassNeedle');
 
+const compassNorth = document.getElementById('compassNorth');
+const cameraRight = new THREE.Vector3();
+let lastNorthAngle;
+
 function updateCompass() {
-  const dir = new THREE.Vector3();
-  activeCamera.getWorldDirection(dir);
-  const az = (Math.atan2(dir.x, -dir.z) * 180) / Math.PI;
-  compassNeedle.setAttribute('transform', `rotate(${az} 30 30)`);
+  // Model north is -Z. Camera right stays horizontal even in a top-down view.
+  activeCamera.updateWorldMatrix(true, false);
+  cameraRight.setFromMatrixColumn(activeCamera.matrixWorld, 0);
+  const angle = Math.atan2(-cameraRight.z, cameraRight.x);
+  if (angle === lastNorthAngle) return;
+  lastNorthAngle = angle;
+  compassNeedle.setAttribute('transform', 'rotate(' + THREE.MathUtils.radToDeg(angle) + ' 30 30)');
+  compassNorth.setAttribute('x', 30 + 20 * Math.sin(angle));
+  compassNorth.setAttribute('y', 30 - 20 * Math.cos(angle));
 }
 
 /* ============================================================
@@ -1002,6 +1020,9 @@ const btnMeasure = document.getElementById('btnMeasure');
 const measureToast = document.getElementById('measureToast');
 const clearMeasurementsBtn = document.getElementById('clearMeasurements');
 let measureActive = false;
+const measureKind = document.getElementById('measureKind');
+const measureMessage = document.getElementById('measureMessage');
+measureKind.addEventListener('change', cancelPoint);
 const measurements = [];
 const raycaster = new THREE.Raycaster();
 const mouseNDC = new THREE.Vector2();
@@ -1012,8 +1033,9 @@ const markerMaterial = new THREE.PointsMaterial({...overlay, size:8, sizeAttenua
 let pending = null, press = null;
 
 function promptMeasure(message) {
-  measureToast.textContent = message || (pending ? 'Select the second point' :
-    currentMode === 'plan' ? 'Select two points · Plan distance' : 'Select two points · 3D distance');
+  measureKind.hidden = currentMode !== 'walk';
+  measureMessage.textContent = message || (pending ? 'Select the second point' :
+    currentMode === 'walk' ? 'Pick two points' : currentMode === 'plan' ? 'Select two points · Plan distance' : 'Select two points · 3D distance');
   clearMeasurementsBtn.classList.toggle('show', !!pending || measurements.length > 0);
 }
 
@@ -1061,15 +1083,29 @@ function pickDimension(e) {
   // The camera clips by view depth, not distance along an oblique ray.
   const view = new THREE.Vector3();
   const hit = hits.find(h => {
-    if (!h.object.isMesh || !h.object.visible) return false;
+    if (!h.object.isMesh) return false;
+    for (let node=h.object; node; node=node.parent) if (!node.visible) return false;
+    const mat = Array.isArray(h.object.material) ? h.object.material[h.face.materialIndex] : h.object.material;
+    if (!mat?.visible || mat.opacity === 0) return false;
     const depth = -view.copy(h.point).applyMatrix4(activeCamera.matrixWorldInverse).z;
     return depth >= activeCamera.near && depth <= activeCamera.far;
   });
+  if (hit && currentMode === 'walk') {
+    const mat = Array.isArray(hit.object.material) ? hit.object.material[hit.face.materialIndex] : hit.object.material;
+    if ((mat.transparent && mat.opacity < .95) || mat.transmission > 0) return null;
+  }
   return hit?.point;
 }
 
+function dimension(a,b,kind) {
+  if (kind === 'Horizontal') return Math.hypot(b.x-a.x,b.z-a.z);
+  if (kind === 'Height') return Math.abs(b.y-a.y);
+  return a.distanceTo(b);
+}
+
 function recordDimension(point) {
-  if (!point) return promptMeasure('Select a visible model surface');
+  if (point === null) return promptMeasure('Glass ? pick a solid surface');
+  if (!point || !Number.isFinite(point.lengthSq())) return promptMeasure('Pick a model surface');
   if (!pending) {
     const marker = new THREE.Points(new THREE.BufferGeometry().setFromPoints([point]),markerMaterial);
     marker.renderOrder = 1001;
@@ -1078,7 +1114,8 @@ function recordDimension(point) {
     return promptMeasure();
   }
   const a = pending.point, b = point;
-  const distance = currentMode === 'plan' ? Math.hypot(b.x-a.x,b.z-a.z) : a.distanceTo(b);
+  const kind = currentMode === 'plan' ? 'Horizontal' : currentMode === 'walk' ? measureKind.value : '3D';
+  const distance = dimension(a,b,kind);
   if (distance < .001) return promptMeasure('Select a different second point');
   const geometry = new THREE.BufferGeometry().setFromPoints([a,b]);
   const line = new THREE.Line(geometry,rulerMaterial);
@@ -1089,7 +1126,7 @@ function recordDimension(point) {
   scene.add(line);
   const labelEl = document.createElement('div');
   labelEl.className = 'measure-label';
-  labelEl.textContent = distance.toFixed(3)+' m · '+(distance/0.3048).toFixed(2)+' ft';
+  labelEl.textContent = (currentMode === 'walk' ? kind+'  ' : '') + distance.toFixed(3)+' m · '+(distance/0.3048).toFixed(2)+' ft';
   document.body.appendChild(labelEl);
   measurements.push({a,b,line,labelEl,mode:currentMode,level:floor});
   cancelPoint();
@@ -1151,7 +1188,7 @@ btnRotate.addEventListener('click', () => {
 });
 
 document.getElementById('btnReset').addEventListener('click', () => {
-  if (currentMode === 'walk') { resetWalkZoom(); setPan(true); }
+  if (currentMode === 'walk') resetWalkZoom();
   if (!modelRoot) return;
   if (currentMode === 'orbit') frameOrbitCamera();
   else if (currentMode === 'plan') frameOrthoCamera();
@@ -1390,7 +1427,6 @@ function startTour() {
   walkStarted = true;
   setMode('walk');
   resetWalkZoom();
-  setPan(true);
   tour = { frames: buildTourRoute(entranceSteps(), flights), index: 0, elapsed: 0, paused: false };
   navGroup.visible = false;
   walkHintEl?.classList.remove('show');
@@ -1443,17 +1479,6 @@ function updateTour(dt) {
   }
 }
 
-/* ============================================================
-   Corner bracket frame (signature element) — draws on resize
-============================================================ */
-function drawCorners() {
-  const w = window.innerWidth, h = window.innerHeight, m = 24, len = 32;
-  document.getElementById('corner-tl').setAttribute('d', `M${m},${m + len} L${m},${m} L${m + len},${m}`);
-  document.getElementById('corner-tr').setAttribute('d', `M${w - m - len},${m} L${w - m},${m} L${w - m},${m + len}`);
-  document.getElementById('corner-bl').setAttribute('d', `M${m},${h - m - len} L${m},${h - m} L${m + len},${h - m}`);
-  document.getElementById('corner-br').setAttribute('d', `M${w - m - len},${h - m} L${w - m},${h - m} L${w - m},${h - m - len}`);
-}
-drawCorners();
 
 /* ============================================================
    Resize
@@ -1466,7 +1491,7 @@ window.addEventListener('resize', () => {
   perspCamera.updateProjectionMatrix();
   if ((modelRoot || preview) && currentMode === 'orbit') frameOrbitCamera(true);
   if (modelRoot && currentMode === 'plan') frameOrthoCamera();
-  drawCorners();
+
 });
 
 /* ============================================================
@@ -1483,6 +1508,79 @@ function updateNavHover(dt) {
     if (ring) ring.material.opacity = 0.85 + ud.hoverT * 0.15;
     if (dot) dot.material.opacity = 0.95;
   }
+}
+
+// North-up mini plan. Only capture a new image on the first visit to
+// each floor and furniture configuration. Only the marker moves per frame.
+const locator = document.getElementById('locator');
+const locatorPin = document.getElementById('locatorPin');
+const locatorCamera = new THREE.OrthographicCamera();
+locatorCamera.up.set(0,0,-1);
+let locatorImage;
+
+function capturePlan(plan) {
+  const {cameraY,bottom,cut} = planSlice(plan,true);
+  const depth = modelSize.z + 1.6;
+  const width = depth * .5;
+  const camera = locatorCamera;
+  Object.assign(camera,{left:-width/2,right:width/2,top:depth/2,bottom:-depth/2,
+    near:cameraY-cut,far:cameraY-bottom});
+  camera.position.set(modelCenter.x,cameraY,modelCenter.z);
+  camera.lookAt(modelCenter.x,0,modelCenter.z);
+  camera.updateProjectionMatrix();
+  const canvas = document.createElement('canvas');
+  canvas.width=256;
+  canvas.height=512;
+  const ctx=canvas.getContext('2d');
+  const viewport=renderer.getViewport(new THREE.Vector4());
+  const source=renderer.domElement;
+  const pixels=Math.min(256,source.width,Math.floor(source.height/2));
+  const units=pixels/renderer.getPixelRatio();
+  const hidden=scene.children.filter(o=>o.visible && o!==modelRoot && !o.isLight && o!==planWalls);
+  const intensity=scene.environmentIntensity;
+  try {
+    for(const o of hidden) o.visible=false;
+    planWalls.visible=true;
+    scene.environmentIntensity=.65;
+    renderer.setViewport(0,0,units,units*2);
+    renderer.render(scene,camera);
+    ctx.drawImage(source,0,source.height-2*pixels,pixels,2*pixels,0,0,256,512);
+  } finally {
+    renderer.setViewport(viewport);
+    scene.environmentIntensity=intensity;
+    planWalls.visible=false;
+    for(const o of hidden) o.visible=true;
+  }
+  const markers=plan===floors[0] ? [...plan.markers,...bedroom.markers] : plan.markers;
+  ctx.fillStyle='#ffcc50';
+  ctx.strokeStyle='#fff';
+  ctx.lineWidth=2;
+  ctx.shadowColor='#8e5500';
+  ctx.shadowBlur=7;
+  for(const [x,z] of markers){
+    ctx.beginPath();
+    ctx.arc(128+(x-modelCenter.x)*256/width,256+(z-modelCenter.z)*512/depth,8,0,Math.PI*2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  return {canvas,width,depth};
+}
+
+function updateLocator(){
+  const pos=perspCamera.position;
+  const show=currentMode==='walk' && modelRoot && !renderer.xr.isPresenting &&
+    Math.abs(pos.z-modelCenter.z)<modelSize.z/2+.7;
+  locator.hidden=!show;
+  if(!show)return;
+  const plan=currentPlan();
+  const key=furnitureVisible?'mapFurnished':'mapEmpty';
+  const image=plan[key] ??= capturePlan(plan);
+  if(locatorImage!==image){
+    locator.replaceChildren(image.canvas,locatorPin);
+    locatorImage=image;
+  }
+  locatorPin.style.left=(50+100*(pos.x-modelCenter.x)/image.width)+'%';
+  locatorPin.style.top=(50+100*(pos.z-modelCenter.z)/image.depth)+'%';
 }
 
 function animate() {
@@ -1504,6 +1602,7 @@ function animate() {
   updateMeasureLabels();
   if (modelRoot) updateFixtures();
   updateLandscape(activeCamera, currentMode === 'plan', dt);
+  updateLocator();
   renderer.render(scene, activeCamera);
 }
 renderer.setAnimationLoop(animate);
