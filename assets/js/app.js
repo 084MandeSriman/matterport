@@ -1539,8 +1539,8 @@ let locatorImage;
 
 function capturePlan(plan) {
   const {cameraY,bottom,cut} = planSlice(plan,true);
-  const depth = modelSize.z + 1.6;
-  const width = depth * .5;
+  const depth = modelSize.z + .12;
+  const width = modelSize.x + .12;
   const camera = locatorCamera;
   Object.assign(camera,{left:-width/2,right:width/2,top:depth/2,bottom:-depth/2,
     near:cameraY-cut,far:cameraY-bottom});
@@ -1548,8 +1548,8 @@ function capturePlan(plan) {
   camera.lookAt(modelCenter.x,0,modelCenter.z);
   camera.updateProjectionMatrix();
   const canvas = document.createElement('canvas');
-  canvas.width=256;
   canvas.height=512;
+  canvas.width=Math.round(canvas.height*width/depth);
   const ctx=canvas.getContext('2d');
   const viewport=renderer.getViewport(new THREE.Vector4());
   const source=renderer.domElement;
@@ -1565,7 +1565,7 @@ function capturePlan(plan) {
     scene.background=new THREE.Color(0xf4f4f4);
     renderer.setViewport(0,0,units,units*2);
     renderer.render(scene,camera);
-    ctx.drawImage(source,0,source.height-2*pixels,pixels,2*pixels,0,0,256,512);
+    ctx.drawImage(source,0,source.height-2*pixels,pixels,2*pixels,0,0,canvas.width,canvas.height);
   } finally {
     renderer.setViewport(viewport);
     scene.environmentIntensity=intensity;
@@ -1581,7 +1581,7 @@ function capturePlan(plan) {
   ctx.shadowBlur=7;
   for(const [x,z] of markers){
     ctx.beginPath();
-    ctx.arc(128+(x-modelCenter.x)*256/width,256+(z-modelCenter.z)*512/depth,8,0,Math.PI*2);
+    ctx.arc(canvas.width*(.5+(x-modelCenter.x)/width),canvas.height*(.5+(z-modelCenter.z)/depth),8,0,Math.PI*2);
     ctx.fill();
     ctx.stroke();
   }
@@ -1598,11 +1598,12 @@ function updateLocator(){
   const key=furnitureVisible?'mapFurnished':'mapEmpty';
   const image=plan[key] ??= capturePlan(plan);
   if(locatorImage!==image){
+    locator.style.aspectRatio=String(image.width/image.depth);
     locator.replaceChildren(image.canvas,locatorPin);
     locatorImage=image;
   }
   locatorPin.style.left=(50+100*(pos.x-modelCenter.x)/image.width)+'%';
-  locatorPin.style.top=(50+100*(pos.z-modelCenter.z)/image.depth)+'%';
+  locatorPin.style.top='clamp(7px, '+(50+100*(pos.z-modelCenter.z)/image.depth)+'%, calc(100% - 7px))';
 }
 
 function animate() {

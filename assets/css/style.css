@@ -430,7 +430,7 @@ body:has(#measureToast.show) #clearMeasurements{top:calc(var(--bar-top) + 118px)
 #skySettings select,#measureKind,.modal-btn,.share-link-input{border-radius:10px}
 #measureKind{border-color:var(--line-dim)}
 #compass{border-radius:50%;background:var(--panel);backdrop-filter:blur(16px);box-shadow:var(--glass-shadow)}
-#locator canvas{border-radius:13px;outline:3px solid #50463cc9}
+#locator canvas{border-radius:4px;outline:1px solid #38383880}
 @media(min-width:901px) and (min-height:701px){#locator{height:min(32dvh,310px,calc(50dvh - var(--bar-top) - 135px))}}
 @media(max-width:900px),(max-height:700px){
   #locator{height:min(26dvh,42vw,210px)}
