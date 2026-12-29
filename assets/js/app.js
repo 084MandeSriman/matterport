@@ -407,6 +407,19 @@ function generateNavSpots() {
 ============================================================ */
 const modeButtons = document.querySelectorAll('.tool-btn[data-mode]');
 const walkHintEl = document.getElementById('walkHint');
+let walkHintTimer;
+function hideWalkHint() {
+  clearTimeout(walkHintTimer);
+  walkHintEl.classList.remove('show');
+}
+function showEntranceHint() {
+  hideWalkHint();
+  walkHintEl.classList.add('show');
+  walkHintTimer = setTimeout(hideWalkHint, 3500);
+}
+window.addEventListener('pointerdown', hideWalkHint, true);
+window.addEventListener('wheel', hideWalkHint, {capture:true, passive:true});
+window.addEventListener('keydown', hideWalkHint, true);
 let currentMode = 'orbit';
 const clock = new THREE.Clock();
 
@@ -425,7 +438,7 @@ function setMode(mode) {
   orbitControls.enabled = mode === 'orbit';
   planControls.enabled = mode === 'plan';
   navGroup.visible = mode === 'walk';
-  walkHintEl?.classList.toggle('show', mode === 'walk');
+  hideWalkHint();
   if (measureActive) btnMeasure.click();
   renderer.domElement.style.cursor = measureActive ? 'crosshair' : (mode === 'walk' ? 'grab' : 'default');
   cursorHotspot.visible = false;
@@ -467,6 +480,7 @@ function approachEntrance() {
   selectLevel(3);
   walkStarted = true;
   setMode('walk');
+  showEntranceHint();
   showFloorSpots();
   navGroup.visible = false;
   const path = new THREE.CubicBezierCurve3(start,
@@ -524,16 +538,21 @@ const LOOK_SENS = 0.0035;
 const walkZoom = document.getElementById('walkZoom');
 const walkPan = document.getElementById('walkPan');
 const walkInstructions = document.getElementById('walkInstructions');
-const lookInstructions = walkInstructions.textContent;
+const touchTips = navigator.maxTouchPoints > 0;
+const stairTip = document.getElementById('stairTip');
+const panTip = document.getElementById('panTip');
+if (touchTips) document.getElementById('stairAction').textContent = 'Tap stairs for the next landing';
 const panOffset = new THREE.Vector2();
 let panEnabled = false;
 function setPan(enabled) {
   panEnabled = enabled;
   walkPan.setAttribute('aria-pressed', String(enabled));
+  stairTip.hidden = enabled;
+  panTip.hidden = !enabled;
   walkInstructions.textContent = enabled
-    ? (navigator.maxTouchPoints > 0 ? 'Drag to pan · two fingers to look around · pinch to zoom'
-      : 'Drag to pan · right-drag to look around · scroll to zoom')
-    : lookInstructions;
+    ? (touchTips ? 'Two-finger drag to look around' : 'Right-drag to look around')
+    : 'Drag to look around';
+  panTip.textContent = touchTips ? 'Drag to pan \u00b7 Pinch to zoom' : 'Drag to pan \u00b7 Scroll to zoom';
   cursorHotspot.visible = false;
   renderer.domElement.style.cursor = enabled ? 'move' : 'grab';
   if (!enabled) {
@@ -1063,7 +1082,7 @@ btnMeasure.addEventListener('click', () => {
   cursorHotspot.visible = false;
   if (currentMode === 'walk') {
     navGroup.visible = !measureActive && !glide;
-    walkHintEl?.classList.toggle('show', !measureActive);
+    hideWalkHint();
   }
   renderer.domElement.style.cursor = measureActive ? 'crosshair' :
     currentMode === 'walk' ? (panEnabled ? 'move' : 'grab') : 'default';
@@ -1429,7 +1448,7 @@ function startTour() {
   resetWalkZoom();
   tour = { frames: buildTourRoute(entranceSteps(), flights), index: 0, elapsed: 0, paused: false };
   navGroup.visible = false;
-  walkHintEl?.classList.remove('show');
+  hideWalkHint();
   setTourButton();
   updateTour(0);
 }
@@ -1439,7 +1458,7 @@ function stopTour() {
   tour = null;
   setTourButton();
   showFloorSpots();
-  walkHintEl?.classList.toggle('show', currentMode === 'walk');
+  hideWalkHint();
 }
 
 btnPlay.addEventListener('click', () => {
@@ -1538,24 +1557,27 @@ function capturePlan(plan) {
   const units=pixels/renderer.getPixelRatio();
   const hidden=scene.children.filter(o=>o.visible && o!==modelRoot && !o.isLight && o!==planWalls);
   const intensity=scene.environmentIntensity;
+  const background=scene.background;
   try {
     for(const o of hidden) o.visible=false;
     planWalls.visible=true;
     scene.environmentIntensity=.65;
+    scene.background=new THREE.Color(0xf4f4f4);
     renderer.setViewport(0,0,units,units*2);
     renderer.render(scene,camera);
     ctx.drawImage(source,0,source.height-2*pixels,pixels,2*pixels,0,0,256,512);
   } finally {
     renderer.setViewport(viewport);
     scene.environmentIntensity=intensity;
+    scene.background=background;
     planWalls.visible=false;
     for(const o of hidden) o.visible=true;
   }
   const markers=plan===floors[0] ? [...plan.markers,...bedroom.markers] : plan.markers;
-  ctx.fillStyle='#ffcc50';
+  ctx.fillStyle='#161616';
   ctx.strokeStyle='#fff';
   ctx.lineWidth=2;
-  ctx.shadowColor='#8e5500';
+  ctx.shadowColor='#00000088';
   ctx.shadowBlur=7;
   for(const [x,z] of markers){
     ctx.beginPath();
