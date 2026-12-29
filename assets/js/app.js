@@ -135,7 +135,7 @@ const raycastTargets = [];
 // the handle from their parent, including unnamed table and chair parts.
 const furnitureMeshes = new Set();
 const furnitureRanges = [
-  [899, 900], [5805, 5806], // dressing stools
+  [899, 901], [5805, 5807], // dressing stool bases, bodies and seat cushions
   [2373, 2442], // dining chairs, table, place settings and centrepiece
   [3691, 3711], // both sections of the sofa
   [3808, 3937], [4058, 4087], // upholstered bed, rug and bedside units
