@@ -1402,7 +1402,7 @@ document.getElementById('btnShare').addEventListener('click', () => {
   document.getElementById('shareFacebook').href = `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(url)}`;
   document.getElementById('shareX').href = `https://twitter.com/intent/tweet?url=${encodeURIComponent(url)}`;
   document.getElementById('shareLinkedIn').href = `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(url)}`;
-  document.getElementById('shareEmail').href = `mailto:?subject=${encodeURIComponent('Appartement — Interactive Walkthrough')}&body=${encodeURIComponent(url)}`;
+  document.getElementById('shareEmail').href = `mailto:?subject=${encodeURIComponent('Apartment — Interactive Walkthrough')}&body=${encodeURIComponent(url)}`;
   shareModal.classList.add('show');
 });
 document.getElementById('shareModalClose').addEventListener('click', () => shareModal.classList.remove('show'));
